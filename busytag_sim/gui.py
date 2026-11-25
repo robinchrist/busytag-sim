@@ -161,23 +161,79 @@ class DeviceView(QWidget):
 
     def _screen(self, p: QPainter) -> None:
         s = self.geo.screen
+        snap = self.snap
         p.save()
         p.setClipPath(s.path())
         p.fillRect(s.rect, Qt.GlobalColor.black)
-        frame = self._frame()
-        if frame is not None and not frame.isNull():
-            # Fit the 240x280 panel; images of other sizes are scaled to fit, centred.
-            fs = frame.size().scaled(int(s.rect.width()), int(s.rect.height()),
-                                     Qt.AspectRatioMode.KeepAspectRatio)
-            target = QRectF(0, 0, fs.width(), fs.height())
-            target.moveCenter(s.rect.center())
-            p.drawImage(target, frame)
-        if self.snap.toolbar:
-            self._toolbar(p, s.rect)
-        dim = 1.0 - self.snap.brightness / 100.0
+        if snap.receiving is not None:
+            self._receiving(p, s.rect, *snap.receiving)
+        elif snap.display_mode == "color":
+            # AT+DC writes the framebuffer directly: no image, no toolbar.
+            p.fillRect(s.rect, QColor(*snap.fill_color))
+        elif snap.display_mode == "qr":
+            self._qr(p, s.rect)
+        else:
+            frame = self._frame()
+            if frame is not None and not frame.isNull():
+                # Fit the 240x280 panel; other sizes are scaled to fit, centred.
+                fs = frame.size().scaled(int(s.rect.width()), int(s.rect.height()),
+                                         Qt.AspectRatioMode.KeepAspectRatio)
+                target = QRectF(0, 0, fs.width(), fs.height())
+                target.moveCenter(s.rect.center())
+                p.drawImage(target, frame)
+            if snap.toolbar:
+                self._toolbar(p, s.rect)
+        dim = 1.0 - snap.backlight / 100.0
         if dim > 0:
             p.fillRect(s.rect, QColor(0, 0, 0, int(255 * dim)))
         p.restore()
+
+    def _receiving(self, p: QPainter, screen: QRectF, name: str, pct: int) -> None:
+        k = screen.height() / SCREEN_H
+        font = QFont("Noto Sans")
+        font.setPixelSize(int(15 * k))
+        p.setFont(font)
+        p.setPen(QColor("#f0f0f0"))
+        p.drawText(screen.adjusted(10 * k, 0, -10 * k, -20 * k),
+                   Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+                   f"Receiving: {name} ({pct}%)")
+        bar = QRectF(screen.left() + 30 * k, screen.center().y() + 20 * k,
+                     screen.width() - 60 * k, 6 * k)
+        p.fillRect(bar, QColor("#333"))
+        p.fillRect(QRectF(bar.left(), bar.top(), bar.width() * pct / 100, bar.height()),
+                   QColor("#f0f0f0"))
+
+    def _qr(self, p: QPainter, screen: QRectF) -> None:
+        """Stand-in for the firmware's QR code; its content is not known."""
+        p.fillRect(screen, Qt.GlobalColor.white)
+        n = 25
+        size = min(screen.width(), screen.height()) * 0.7
+        cell = size / n
+        x0 = screen.center().x() - size / 2
+        y0 = screen.top() + (screen.height() - size) / 2 - 12 * cell / 5
+        finders = [(0, 0), (n - 7, 0), (0, n - 7)]
+
+        def in_finder(x: int, y: int) -> bool | None:
+            for fx, fy in finders:
+                if fx <= x < fx + 7 and fy <= y < fy + 7:
+                    dx, dy = x - fx, y - fy
+                    ring = min(dx, dy, 6 - dx, 6 - dy)
+                    return ring != 1
+            return None
+
+        for y in range(n):
+            for x in range(n):
+                f = in_finder(x, y)
+                dark = f if f is not None else ((x * 7 + y * 13 + x * y) % 5 < 2)
+                if dark:
+                    p.fillRect(QRectF(x0 + x * cell, y0 + y * cell, cell + 0.5, cell + 0.5),
+                               Qt.GlobalColor.black)
+        font = QFont("Noto Sans")
+        font.setPixelSize(int(cell * 2.4))
+        p.setFont(font)
+        p.setPen(QColor("#555"))
+        p.drawText(QRectF(screen.left(), y0 + size + cell, screen.width(), cell * 4),
+                   Qt.AlignmentFlag.AlignCenter, "QR placeholder")
 
     def _toolbar(self, p: QPainter, screen: QRectF) -> None:
         k = screen.height() / SCREEN_H
@@ -258,7 +314,7 @@ class Window(QWidget):
     def _status(self) -> None:
         s = self.view.snap
         self.strip.update()
-        self.status.setText(f"{self.port}  image={s.image}  brightness={s.brightness}  "
+        self.status.setText(f"{self.port}  {s.display_mode}={s.image}  backlight={s.backlight}  "
                             f"pattern={'playing' if s.playing else 'stopped'}")
 
 

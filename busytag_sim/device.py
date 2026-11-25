@@ -1,11 +1,13 @@
-"""Simulated BusyTag state: settings, file storage and the LED engine.
+"""Simulated BusyTag state: settings, file storage, display state and the LED engine.
 
+Behaviour follows a static analysis of firmware v3.0 (see docs/protocol.md).
 Everything here is thread-safe behind one lock; the protocol thread mutates it, the
 LED thread advances patterns, and the GUI reads snapshots.
 """
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import threading
@@ -16,11 +18,15 @@ from pathlib import Path
 from typing import Callable
 
 NUM_LEDS = 7
-# LED-mask bit 7 is not an LED: the running-light patterns set it on every step
-# (129, 130, ... 192), which only makes sense as "turn the unmasked LEDs off".
+# Mask bit 7: LEDs outside the mask go dark (AT+SC) or back to the solid-colour
+# frame (pattern lines).
 EXCLUSIVE_BIT = 0x80
-TOTAL_STORAGE = 8 * 1024 * 1024
+# FAT on a 3 MiB "storage" partition; the exact usable size is not known.
+TOTAL_STORAGE = 3_104_768
 MAX_FILENAME = 255
+FADE_TICK = 0.00025      # pattern fade timer: 250 us
+FADE_STEP = 5            # levels per channel per fade step
+ENDLESS = 255            # PP repeat count meaning "until stopped"
 
 RGB = tuple[int, int, int]
 OFF: RGB = (0, 0, 0)
@@ -37,6 +43,13 @@ def to_hex(rgb: RGB) -> str:
     return "%02X%02X%02X" % rgb
 
 
+def led_output(rgb: RGB) -> RGB:
+    """What the LED shows: colours mixing two or more channels are driven at 30%."""
+    if sum(1 for c in rgb if c) >= 2:
+        return (round(rgb[0] * 0.3), round(rgb[1] * 0.3), round(rgb[2] * 0.3))
+    return rgb
+
+
 @dataclass
 class PatternLine:
     led_bits: int
@@ -47,6 +60,7 @@ class PatternLine:
 
 @dataclass
 class Settings:
+    """Persisted device settings (the firmware keeps these in NVS)."""
     image: str = "def.png"
     brightness: int = 100
     solid_bits: int = 127
@@ -62,6 +76,10 @@ class Settings:
         default_factory=lambda: {0: (True, 0), 1: (True, 1), 2: (False, 1)})
     wifi_mode: int = 0
     timezone: str = ""
+    power_save: bool = False
+    auto_dim: bool = False
+    dim_after: int = 60      # seconds idle, 1..120 (default unknown)
+    dim_level: int = 5       # backlight level when dimmed, 0..20 (default unknown)
 
     def to_json(self) -> dict:
         d = self.__dict__.copy()
@@ -83,56 +101,64 @@ class Settings:
 
 
 class LedEngine:
-    """Solid colour and pattern playback for the 7 LEDs.
+    """Solid colour and pattern playback for the 7 LEDs, timed like firmware v3.0.
 
-    Pattern timing: each line fades the masked LEDs to its colour over
-    ``speed * unit_ms`` and then holds for ``delay * unit_ms``. The unit is a
-    guess (10 ms makes the library's predefined patterns look plausible).
+    A pattern line moves each channel of the masked LEDs towards its colour by up to
+    5 levels every (speed + 1) x 250 us, so speed is a fade *rate*. Its delay (ms)
+    starts with the line and overlaps the fade; the next line starts once both the
+    fade and the delay are done.
     """
 
-    def __init__(self, unit_ms: float = 10.0):
-        self.unit = unit_ms / 1000.0
+    def __init__(self):
         self.leds: list[RGB] = [OFF] * NUM_LEDS
+        self.base: list[RGB] = [OFF] * NUM_LEDS   # frame set by the last AT+SC
         self.playing = False
         self.repeat = 0
         self._lines: list[PatternLine] = []
-        self._cycle = 0
+        self._pass = 0
         self._index = 0
-        self._step_start = 0.0
+        self._start = 0.0
         self._from: list[RGB] = []
         self._to: list[RGB] = []
 
-    @staticmethod
-    def apply_mask(leds: list[RGB], bits: int, color: RGB) -> list[RGB]:
-        out = list(leds)
+    def set_solid(self, bits: int, color: RGB) -> None:
+        out = list(self.leds)
         for i in range(NUM_LEDS):
             if bits & (1 << i):
                 out[i] = color
             elif bits & EXCLUSIVE_BIT:
                 out[i] = OFF
-        return out
+        self.leds = out
+        self.base = list(out)
 
-    def set_solid(self, bits: int, color: RGB) -> None:
-        self.leds = self.apply_mask(self.leds, bits, color)
+    def revert(self) -> None:
+        self.playing = False
+        self.leds = list(self.base)
 
     def start(self, lines: list[PatternLine], repeat: int, now: float) -> None:
-        if not lines:
-            return
         self._lines = list(lines)
         self.repeat = repeat
         self.playing = True
-        self._cycle = 0
-        self._begin_step(0, now)
+        self._pass = 0
+        self._begin(0, now)
 
-    def stop(self) -> None:
-        self.playing = False
-
-    def _begin_step(self, index: int, now: float) -> None:
+    def _begin(self, index: int, now: float) -> None:
         self._index = index
-        self._step_start = now
+        self._start = now
         line = self._lines[index]
+        color = parse_hex(line.color)
         self._from = list(self.leds)
-        self._to = self.apply_mask(self.leds, line.led_bits, parse_hex(line.color))
+        self._to = [color if line.led_bits & (1 << i)
+                    else self.base[i] if line.led_bits & EXCLUSIVE_BIT
+                    else self.leds[i]
+                    for i in range(NUM_LEDS)]
+
+    def _line_times(self, line: PatternLine) -> tuple[float, float]:
+        """(fade duration, total line duration) in seconds."""
+        delta = max((abs(b - a) for c0, c1 in zip(self._from, self._to)
+                     for a, b in zip(c0, c1)), default=0)
+        fade = math.ceil(delta / FADE_STEP) * (max(line.speed, 0) + 1) * FADE_TICK
+        return fade, max(fade, max(line.delay, 0) / 1000.0)
 
     def tick(self, now: float) -> bool:
         """Advance playback; returns True when the pattern has just finished."""
@@ -140,36 +166,37 @@ class LedEngine:
             return False
         while True:
             line = self._lines[self._index]
-            fade = line.speed * self.unit
-            hold = line.delay * self.unit
-            t = now - self._step_start
-            if t < fade:
-                f = t / fade
-                self.leds = [(round(r0 + (r1 - r0) * f), round(g0 + (g1 - g0) * f),
-                              round(b0 + (b1 - b0) * f))
-                             for (r0, g0, b0), (r1, g1, b1) in zip(self._from, self._to)]
-                return False
-            self.leds = list(self._to)
-            if t < fade + hold:
+            _, total = self._line_times(line)
+            t = now - self._start
+            move = int(t / ((max(line.speed, 0) + 1) * FADE_TICK)) * FADE_STEP
+
+            def step(a: int, b: int) -> int:
+                return b if abs(b - a) <= move else a + (move if b > a else -move)
+
+            self.leds = [(step(c0[0], c1[0]), step(c0[1], c1[1]), step(c0[2], c1[2]))
+                         for c0, c1 in zip(self._from, self._to)]
+            if t < total:
                 return False
             nxt = self._index + 1
             if nxt >= len(self._lines):
-                self._cycle += 1
-                # 255 is what the library sends for "non-stop".
-                if self.repeat != 255 and self._cycle >= max(self.repeat, 1):
-                    self.playing = False
+                self._pass += 1
+                if self.repeat != ENDLESS and self._pass >= self.repeat:
+                    self.revert()
                     return True
                 nxt = 0
-            step_end = self._step_start + fade + hold
-            self._begin_step(nxt, step_end if now - step_end < 1.0 else now)
+            end = self._start + total
+            self._begin(nxt, end if now - end < 1.0 else now)
 
 
 @dataclass
 class Snapshot:
-    leds: list[RGB]
+    leds: list[RGB]          # as shown (30% rule applied)
     image: str
     image_version: int
-    brightness: int
+    display_mode: str        # "image" | "color" | "qr"
+    fill_color: RGB
+    receiving: tuple[str, int] | None
+    backlight: int           # effective backlight, 0..100
     toolbar: bool
     bar_opacity: int
     toolbar_items: dict[int, tuple[bool, int]]
@@ -178,7 +205,7 @@ class Snapshot:
 
 
 class Device:
-    def __init__(self, storage: Path, name: str, firmware: str, unit_ms: float):
+    def __init__(self, storage: Path, name: str, firmware: str):
         self.lock = threading.RLock()
         self.name = name
         self.firmware = firmware
@@ -187,9 +214,15 @@ class Device:
         self.files_dir.mkdir(parents=True, exist_ok=True)
         self._state_file = storage / "state.json"
         self.settings = self._load()
-        self.engine = LedEngine(unit_ms)
+        self.engine = LedEngine()
         self.engine.set_solid(self.settings.solid_bits, parse_hex(self.settings.solid_color))
         self.image_version = 0
+        # Not persisted by the firmware:
+        self.display_mode = "image"
+        self.fill_color: RGB = (0xFF, 0xFF, 0xFF)
+        self.download_progress = False
+        self.receiving: tuple[str, int] | None = None
+        self.last_input = time.monotonic()
         # Called (outside the lock) with event lines such as "+evn:PP,0".
         self.on_event: Callable[[str], None] = lambda line: None
         if not any(self.files_dir.iterdir()):
@@ -221,7 +254,8 @@ class Device:
         return self.files_dir / name
 
     def list_files(self) -> list[tuple[str, int]]:
-        return sorted((p.name, p.stat().st_size) for p in self.files_dir.iterdir() if p.is_file())
+        return sorted((p.name, p.stat().st_size) for p in self.files_dir.iterdir()
+                      if p.is_file() and not p.name.startswith("."))
 
     def free_space(self) -> int:
         return max(0, TOTAL_STORAGE - sum(size for _, size in self.list_files()))
@@ -238,7 +272,7 @@ class Device:
 
     def is_displayed(self, name: str) -> bool:
         with self.lock:
-            return name == self.settings.image
+            return self.display_mode == "image" and name == self.settings.image
 
     def delete_file(self, name: str) -> str:
         """Returns "" on success, else an ERROR code."""
@@ -257,7 +291,7 @@ class Device:
         with self.lock:
             self.image_version += 1
 
-    # -- display / LEDs ----------------------------------------------------------
+    # -- display -------------------------------------------------------------
 
     def show(self, name: str) -> bool:
         path = self.file_path(name)
@@ -265,16 +299,44 @@ class Device:
             return False
         with self.lock:
             self.settings.image = name
+            self.display_mode = "image"
             self.image_version += 1
         self.save()
         return True
+
+    def fill(self, rgb: RGB) -> None:
+        """AT+DC: stop the image and fill the panel with one colour."""
+        with self.lock:
+            self.fill_color = rgb
+            self.display_mode = "color"
+
+    def show_qr(self, on: bool) -> None:
+        with self.lock:
+            if on:
+                self.display_mode = "qr"
+            elif self.display_mode == "qr":
+                self.display_mode = "image"
+                self.image_version += 1
+
+    def input_activity(self) -> None:
+        self.last_input = time.monotonic()  # any USB input wakes a dimmed backlight
+
+    def backlight(self) -> int:
+        with self.lock:
+            s = self.settings
+            idle = time.monotonic() - self.last_input
+            if s.auto_dim and idle >= s.dim_after and s.dim_level < s.brightness:
+                return s.dim_level
+            return s.brightness
+
+    # -- LEDs ----------------------------------------------------------------
 
     def set_solid(self, bits: int, color: str) -> None:
         rgb = parse_hex(color)
         events = []
         with self.lock:
             if self.engine.playing:
-                self.engine.stop()
+                self.engine.playing = False
                 events.append("+evn:PP,0")
             self.settings.solid_bits = bits
             self.settings.solid_color = to_hex(rgb)
@@ -283,38 +345,47 @@ class Device:
         for e in events:
             self.on_event(e)
 
+    def set_pattern(self, lines: list[PatternLine]) -> None:
+        """Replace the stored pattern (persisted); a running one is stopped."""
+        with self.lock:
+            self.settings.pattern = list(lines)
+            if self.engine.playing:
+                self.engine.revert()
+        self.save()
+
     def play(self, allow: bool, repeat: int) -> None:
         events = []
         with self.lock:
-            if allow:
+            if allow and repeat > 0:
                 self.engine.start(self.settings.pattern, repeat, time.monotonic())
                 events.append("+evn:PP,1")
             elif self.engine.playing:
-                self.engine.stop()
-                events += self._revert_locked()
+                # PP=0 (or a count of 0) jumps straight back to the solid colour.
+                self.engine.revert()
+                events += self._revert_events()
         for e in events:
             self.on_event(e)
 
-    def _revert_locked(self) -> list[str]:
+    def _revert_events(self) -> list[str]:
         s = self.settings
-        self.engine.set_solid(127, OFF)
-        self.engine.set_solid(s.solid_bits, parse_hex(s.solid_color))
         return ["+evn:PP,0", f"+evn:SC,{s.solid_bits},{s.solid_color}"]
 
     def tick(self) -> None:
         events = []
         with self.lock:
             if self.engine.tick(time.monotonic()):
-                events = self._revert_locked()
+                events = self._revert_events()
         for e in events:
             self.on_event(e)
 
     def snapshot(self) -> Snapshot:
+        backlight = self.backlight()
         with self.lock:
             s = self.settings
-            return Snapshot(list(self.engine.leds), s.image, self.image_version, s.brightness,
-                            s.toolbar, s.bar_opacity, dict(s.toolbar_items),
-                            self.engine.playing, self.files_dir)
+            return Snapshot([led_output(c) for c in self.engine.leds], s.image,
+                            self.image_version, self.display_mode, self.fill_color,
+                            self.receiving, backlight, s.toolbar, s.bar_opacity,
+                            dict(s.toolbar_items), self.engine.playing, self.files_dir)
 
     def run_led_thread(self, stop: threading.Event, hz: float = 100.0) -> None:
         while not stop.wait(1.0 / hz):

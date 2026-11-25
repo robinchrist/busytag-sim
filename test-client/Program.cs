@@ -38,8 +38,9 @@ async Task<bool> Upload(string path)
     writeDone = new TaskCompletionSource();
     await device.SendNewFile(path);
     var ok = await Task.WhenAny(uploaded.Task, Task.Delay(15000)) == uploaded.Task && uploaded.Task.Result;
-    await Task.WhenAny(writeDone.Task, Task.Delay(5000));
-    return ok && writeDone.Task.IsCompleted;
+    // Firmware v3.0 sends no WIS events; wait only if the device reported a write.
+    if (device.IsWritingToStorage) await Task.WhenAny(writeDone.Task, Task.Delay(5000));
+    return ok && !device.IsWritingToStorage;
 }
 device.ConnectionError += (_, e) => Console.WriteLine($"connection error: {e}");
 
@@ -73,7 +74,7 @@ await Task.Delay(pause * 2);
 
 var gif = Path.Combine(AppContext.BaseDirectory, "spinner.gif");
 var sw = System.Diagnostics.Stopwatch.StartNew();
-Check(await Upload(gif), "upload spinner.gif (OK and WIS,0)");
+Check(await Upload(gif), "upload spinner.gif");
 Console.WriteLine($"  upload took {sw.ElapsedMilliseconds} ms for {new FileInfo(gif).Length} bytes");
 Check(await device.FileExistsInDeviceStorageAsync("spinner.gif"), "spinner.gif listed");
 Check(await device.ShowPictureAsync("spinner.gif"), "show spinner.gif");

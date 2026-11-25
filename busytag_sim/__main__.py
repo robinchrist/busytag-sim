@@ -20,11 +20,12 @@ def main() -> int:
     ap.add_argument("--name", default="busytag-5100A1", help="device name (must start with busytag-)")
     ap.add_argument("--firmware", default="3.0",
                     help="reported firmware; keep >= 2.0 so files go over serial")
-    ap.add_argument("--time-unit-ms", type=float, default=10.0,
-                    help="pattern speed/delay unit in ms (a guess; default: %(default)s)")
     ap.add_argument("--flash-speed", type=float, default=100.0, metavar="KB_PER_S",
-                    help="flash write speed in KiB/s; the device is busy for "
-                         "size/speed after each upload (default: %(default)s)")
+                    help="flash write speed in KiB/s; uploads are received no faster "
+                         "(default: %(default)s)")
+    ap.add_argument("--wis-events", action="store_true",
+                    help="send +evn:WIS,1/WIS,0 around upload completion, as BusyTag.Lib "
+                         "expects from some firmware; v3.0 does not send them")
     ap.add_argument("--headless", action="store_true", help="no window")
     ap.add_argument("--minimal", action="store_true",
                     help="show only the device front plate (no LED readout, status line or halo)")
@@ -36,8 +37,9 @@ def main() -> int:
     logging.basicConfig(level=logging.WARNING - 10 * min(args.verbose, 2),
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
-    device = Device(args.storage, args.name, args.firmware, args.time_unit_ms)
-    proto = Protocol(device, args.port, flash_speed=args.flash_speed * 1024)
+    device = Device(args.storage, args.name, args.firmware)
+    proto = Protocol(device, args.port, flash_speed=args.flash_speed * 1024,
+                     wis_events=args.wis_events)
     try:
         proto.lock()
     except (OSError, RuntimeError) as e:
