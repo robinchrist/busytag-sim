@@ -7,7 +7,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from importlib import resources
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import (QColor, QFont, QImage, QMovie, QPainter, QPainterPath, QPen,
                            QRadialGradient)
 from PySide6.QtSvg import QSvgRenderer
@@ -55,9 +55,12 @@ class Geometry:
 
 
 class DeviceView(QWidget):
-    def __init__(self, device: Device):
+    def __init__(self, device: Device, minimal: bool = False):
         super().__init__()
         self.dev = device
+        # Minimal: the front plate only, no halo and no room around it.
+        self.minimal = minimal
+        self.margin = 0.0 if minimal else MARGIN
         svg = (resources.files("busytag_sim") / "assets" / "busytag.svg").read_bytes()
         self.svg = QSvgRenderer(svg)
         self.geo = Geometry(svg)
@@ -66,11 +69,16 @@ class DeviceView(QWidget):
         self._image: QImage | None = None
         self._movie: QMovie | None = None
         w, h = self.geo.size
-        self.setMinimumSize(int((w + 2 * MARGIN) * 0.6), int((h + 2 * MARGIN) * 0.6))
-        self.resize(int(w + 2 * MARGIN), int(h + 2 * MARGIN))
+        m = self.margin
+        self.setMinimumSize(int((w + 2 * m) * 0.4), int((h + 2 * m) * 0.4))
+        self.resize(int(w + 2 * m), int(h + 2 * m))
         timer = QTimer(self)
         timer.timeout.connect(self.refresh)
         timer.start(16)
+
+    def sizeHint(self) -> QSize:
+        w, h = self.geo.size
+        return QSize(int(w + 2 * self.margin), int(h + 2 * self.margin))
 
     # -- state -----------------------------------------------------------------
 
@@ -114,7 +122,8 @@ class DeviceView(QWidget):
         p.fillRect(self.rect(), QColor("#0d0d11"))
 
         w, h = self.geo.size
-        scale = min(self.width() / (w + 2 * MARGIN), self.height() / (h + 2 * MARGIN))
+        m = self.margin
+        scale = min(self.width() / (w + 2 * m), self.height() / (h + 2 * m))
         p.translate((self.width() - w * scale) / 2, (self.height() - h * scale) / 2)
         p.scale(scale, scale)
 
@@ -122,7 +131,8 @@ class DeviceView(QWidget):
         lit = [(pos, c) for pos, c in zip(self.geo.leds, leds) if c.rgb() & 0xFFFFFF]
 
         # Halo: light escaping the rim onto the surroundings.
-        self._glow(p, lit, HALO_RADIUS, 0.45, None)
+        if not self.minimal:
+            self._glow(p, lit, HALO_RADIUS, 0.45, None)
         self.svg.render(p, QRectF(0, 0, w, h))
         self._screen(p)
         # Rim: the translucent plastic scatters each LED's light along the edge.
@@ -224,11 +234,11 @@ class LedStrip(QWidget):
 
 
 class Window(QWidget):
-    def __init__(self, device: Device, port: str):
+    def __init__(self, device: Device, port: str, minimal: bool = False):
         super().__init__()
         self.setWindowTitle(f"BusyTag simulator - {device.name}")
         self.setStyleSheet("background:#0d0d11; color:#bbb;")
-        self.view = DeviceView(device)
+        self.view = DeviceView(device, minimal)
         self.strip = LedStrip(self.view)
         self.status = QLabel()
         self.status.setStyleSheet("padding:4px; font-family:monospace;")
@@ -238,6 +248,8 @@ class Window(QWidget):
         layout.addWidget(self.view, 1)
         layout.addWidget(self.strip)
         layout.addWidget(self.status)
+        self.strip.setVisible(not minimal)
+        self.status.setVisible(not minimal)
         self.port = port
         timer = QTimer(self)
         timer.timeout.connect(self._status)
@@ -250,8 +262,8 @@ class Window(QWidget):
                             f"pattern={'playing' if s.playing else 'stopped'}")
 
 
-def run(device: Device, port: str) -> int:
+def run(device: Device, port: str, minimal: bool = False) -> int:
     app = QApplication.instance() or QApplication([])
-    win = Window(device, port)
+    win = Window(device, port, minimal)
     win.show()
     return app.exec()

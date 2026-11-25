@@ -23,6 +23,8 @@ def main() -> int:
     ap.add_argument("--time-unit-ms", type=float, default=10.0,
                     help="pattern speed/delay unit in ms (a guess; default: %(default)s)")
     ap.add_argument("--headless", action="store_true", help="no window")
+    ap.add_argument("--minimal", action="store_true",
+                    help="show only the device front plate (no LED readout, status line or halo)")
     ap.add_argument("-v", "--verbose", action="count", default=0)
     args = ap.parse_args()
 
@@ -40,7 +42,7 @@ def main() -> int:
             stop.wait()
             return 0
         from .gui import run
-        return run(device, args.port)
+        return run(device, args.port, args.minimal)
     except KeyboardInterrupt:
         return 0
     finally:

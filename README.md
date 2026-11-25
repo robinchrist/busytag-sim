@@ -35,7 +35,7 @@ Debian/Ubuntu/Fedora).
 disconnect); `gadget.sh down` removes the device; `gadget.sh status` shows the ports.
 
 Options: `--storage DIR` (default `~/.local/share/busytag-sim`: uploaded files and
-settings persist), `--name`, `--firmware`, `--time-unit-ms`, `--headless`, `-v`/`-vv`
+settings persist), `--name`, `--firmware`, `--time-unit-ms`, `--headless`, `--minimal` (device front plate only), `-v`/`-vv`
 (log commands).
 
 ## Device model (and its guesses)
