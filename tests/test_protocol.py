@@ -21,7 +21,7 @@ class ProtocolTest(unittest.TestCase):
         self.master, slave = os.openpty()
         tty.setraw(self.master)
         self.dev = Device(Path(self.tmp.name), "busytag-5100A1", "3.0", unit_ms=1.0)
-        self.proto = Protocol(self.dev, os.ttyname(slave), wis_delay=0.05)
+        self.proto = Protocol(self.dev, os.ttyname(slave), flash_speed=1024 * 1024)
         os.close(slave)
         self.stop = threading.Event()
         threading.Thread(target=self.proto.run, args=(self.stop,), daemon=True).start()
@@ -83,6 +83,27 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(self.cmd("AT+DF=t.gif", until=b"\r\n"), "ERROR:0\r\n")
         self.assertEqual(self.cmd("AT+SP=nope.png", until=b"\r\n"), "ERROR:3\r\n")
 
+    def test_overwrite_displayed_file_refused(self):
+        self.assertEqual(self.cmd("AT+SP?").split()[0], "+SP:def.png")
+        self.assertEqual(self.cmd("AT+UF=def.png,10", until=b"\r\n"), "ERROR:3\r\n")
+        self.assertIsNone(self.proto.upload)  # still in command mode
+        self.assertTrue(self.cmd("AT+GDN").endswith("OK\r\n"))
+
+    def test_flash_write_time(self):
+        self.proto.flash_speed = 20 * 1024  # 10 KiB -> 0.5 s
+        data = bytes(10 * 1024)
+        self.assertEqual(self.cmd("AT+UF=big.png,10240", until=b">"), ">")
+        os.write(self.master, data)
+        t0 = time.monotonic()
+        self.assertIn("+evn:WIS,1", self.read(b"OK\r\n").decode())
+        os.write(self.master, b"AT+GDN\n")  # sent while the device is writing
+        out = self.read(b"+DN:", timeout=2).decode()
+        elapsed = time.monotonic() - t0
+        self.assertLess(out.index("+evn:WIS,0"), out.index("+DN:"))  # answered after the write
+        self.assertGreaterEqual(elapsed, 0.45)
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual((self.dev.files_dir / "big.png").stat().st_size, 10240)
+
     def test_solid_and_mask(self):
         self.cmd("AT+SC=127,000000")
         self.cmd("AT+SC=15,0000FF")
@@ -104,6 +125,12 @@ class ProtocolTest(unittest.TestCase):
         self.assertIn("+evn:SC,127,990000", end)
         self.assertEqual(self.dev.snapshot().leds, [(0x99, 0, 0)] * 7)
         self.assertEqual(self.cmd("AT+PP?", until=b"\r\n"), "+PP:0,2\r\n")
+
+    def test_second_instance_refused(self):
+        self.proto.lock()
+        other = Protocol(self.dev, self.proto.port)
+        with self.assertRaises(RuntimeError):
+            other.lock()
 
     def test_unknown(self):
         self.assertEqual(self.cmd("AT+NOPE", until=b"\r\n"), "ERROR:1\r\n")

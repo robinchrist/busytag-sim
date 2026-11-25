@@ -236,6 +236,10 @@ class Device:
             if name == self.settings.image:
                 self.image_version += 1
 
+    def is_displayed(self, name: str) -> bool:
+        with self.lock:
+            return name == self.settings.image
+
     def delete_file(self, name: str) -> str:
         """Returns "" on success, else an ERROR code."""
         path = self.file_path(name)

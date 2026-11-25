@@ -7,6 +7,7 @@ timing: the library stops reading after the first chunk unless it already contai
 from __future__ import annotations
 
 import errno
+import fcntl
 import logging
 import os
 import select
@@ -28,10 +29,10 @@ def err(code: str) -> str:
 
 
 class Protocol:
-    def __init__(self, device: Device, port: str, wis_delay: float = 0.15):
+    def __init__(self, device: Device, port: str, flash_speed: float = 100 * 1024):
         self.dev = device
         self.port = port
-        self.wis_delay = wis_delay
+        self.flash_speed = flash_speed  # bytes per second
         self.fd: int | None = None
         self.wlock = threading.Lock()
         self.buf = bytearray()
@@ -75,6 +76,19 @@ class Protocol:
             self.handlers[name] = lambda a: OK
 
     # -- I/O -------------------------------------------------------------------
+
+    def lock(self) -> None:
+        """Claim the port for this process for its whole lifetime (across reopens).
+
+        Two simulators on one port each read part of the host's commands, which
+        corrupts every exchange; fail at startup instead.
+        """
+        self._lock_fd = os.open(self.port, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(self._lock_fd)
+            raise RuntimeError(f"{self.port} is in use by another simulator") from None
 
     def open(self) -> None:
         fd = os.open(self.port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
@@ -238,16 +252,23 @@ class Protocol:
             return err("1")
         if size > self.dev.free_space():
             return err("2")
+        if self.dev.is_displayed(name):
+            # The firmware's image decoder holds the displayed file open, so opening it
+            # for writing fails; BusyTag.Lib switches to another image first.
+            return err("3")
         self.upload = (name, size, bytearray())
         return ">"
 
     def finish_upload(self, name: str, data: bytes) -> None:
-        self.dev.write_file(name, data)
-        log.info("received %s (%d bytes)", name, len(data))
-        # Firmware 2.x+ reports the flash write with WIS events; apps wait for WIS,0
-        # before showing the file.
+        # Firmware 2.x+ acknowledges the data, then writes it to flash between WIS,1
+        # and WIS,0. The device handles no commands during the write: anything sent
+        # meanwhile is answered late (BusyTag.Lib notes AT+SP= times out while WIS=1).
         self.send("+evn:WIS,1\r\n" + OK)
-        threading.Timer(self.wis_delay, self.event, ("+evn:WIS,0",)).start()
+        duration = len(data) / self.flash_speed
+        log.info("received %s (%d bytes), flash write %.2f s", name, len(data), duration)
+        time.sleep(duration)
+        self.dev.write_file(name, data)
+        self.event("+evn:WIS,0")
 
     def cmd_sp(self, name):
         if name is None:

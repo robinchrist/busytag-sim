@@ -5,6 +5,12 @@ using BusyTag.Lib;
 using BusyTag.Lib.Util;
 
 var argv = args.ToList();
+// BUSYTAG_TRACE=<file>: write the library's Debug output (TX/RX lines) there; needs a Debug build.
+if (Environment.GetEnvironmentVariable("BUSYTAG_TRACE") is { Length: > 0 } tracePath)
+{
+    System.Diagnostics.Trace.Listeners.Add(new System.Diagnostics.TextWriterTraceListener(tracePath));
+    System.Diagnostics.Trace.AutoFlush = true;
+}
 var fast = argv.Remove("--fast");
 var pause = fast ? 300 : 2500;
 string? port = argv.FirstOrDefault();
@@ -25,6 +31,16 @@ var uploaded = new TaskCompletionSource<bool>();
 device.ReceivedDeviceBasicInformation += (_, _) => ready.TrySetResult();
 device.WritingInStorage += (_, writing) => { if (!writing) writeDone.TrySetResult(); };
 device.FileUploadFinished += (_, e) => uploaded.TrySetResult(e.Success);
+
+async Task<bool> Upload(string path)
+{
+    uploaded = new TaskCompletionSource<bool>();
+    writeDone = new TaskCompletionSource();
+    await device.SendNewFile(path);
+    var ok = await Task.WhenAny(uploaded.Task, Task.Delay(15000)) == uploaded.Task && uploaded.Task.Result;
+    await Task.WhenAny(writeDone.Task, Task.Delay(5000));
+    return ok && writeDone.Task.IsCompleted;
+}
 device.ConnectionError += (_, e) => Console.WriteLine($"connection error: {e}");
 
 int failures = 0;
@@ -56,14 +72,16 @@ Check(await device.SetNewCustomPattern(running, true, false), "green running lig
 await Task.Delay(pause * 2);
 
 var gif = Path.Combine(AppContext.BaseDirectory, "spinner.gif");
-await device.SendNewFile(gif);
-Check(await Task.WhenAny(uploaded.Task, Task.Delay(15000)) == uploaded.Task && uploaded.Task.Result, "upload spinner.gif");
-await Task.WhenAny(writeDone.Task, Task.Delay(3000));
-Check(writeDone.Task.IsCompleted, "WIS,0 after upload");
+var sw = System.Diagnostics.Stopwatch.StartNew();
+Check(await Upload(gif), "upload spinner.gif (OK and WIS,0)");
+Console.WriteLine($"  upload took {sw.ElapsedMilliseconds} ms for {new FileInfo(gif).Length} bytes");
 Check(await device.FileExistsInDeviceStorageAsync("spinner.gif"), "spinner.gif listed");
 Check(await device.ShowPictureAsync("spinner.gif"), "show spinner.gif");
 Check(device.CurrentImageName == "spinner.gif", "current image updated");
 await Task.Delay(pause);
+// The device refuses to overwrite the displayed file; the library switches away first.
+Check(await Upload(gif), "re-upload displayed spinner.gif");
+Check(await device.ShowPictureAsync("spinner.gif"), "show spinner.gif again");
 
 Check(await device.SetDisplayBrightnessAsync(40), "brightness 40");
 Check(await device.GetDisplayBrightnessAsync() == 40, "read back brightness");

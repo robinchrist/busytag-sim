@@ -35,7 +35,8 @@ Debian/Ubuntu/Fedora).
 disconnect); `gadget.sh down` removes the device; `gadget.sh status` shows the ports.
 
 Options: `--storage DIR` (default `~/.local/share/busytag-sim`: uploaded files and
-settings persist), `--name`, `--firmware`, `--time-unit-ms`, `--headless`, `--minimal` (device front plate only), `-v`/`-vv`
+settings persist), `--name`, `--firmware`, `--time-unit-ms`, `--flash-speed` (KiB/s, default 100), `--headless`,
+`--minimal` (device front plate only), `-v`/`-vv`
 (log commands).
 
 ## Device model (and its guesses)
@@ -54,6 +55,13 @@ settings persist), `--name`, `--firmware`, `--time-unit-ms`, `--headless`, `--mi
 - The rim glow is a light model, not a measurement: each LED is a point light whose
   brightness falls off with distance; contributions add up, clipped to the rim, plus a
   fainter halo around the device.
+- Uploads: after the data the device replies `+evn:WIS,1` + `OK`, writes to flash
+  for size / `--flash-speed` (100 KiB/s assumed), then sends `+evn:WIS,0`. Commands
+  sent during the write are answered only afterwards, as on the device.
+- Uploading to the file currently on screen fails with `ERROR:3` (the firmware's
+  decoder holds it open). BusyTag.Lib switches to another image first; for frequent
+  updates, alternate between two file names.
+- Only one simulator can use a port; a second one exits with an error.
 - Display: 240x280; images are scaled to fit. Toolbar items 0/1/2 are shown as Wi-Fi,
   clock and temperature.
 
@@ -66,4 +74,6 @@ cd test-client && dotnet run -- --fast             # BusyTag.Lib end to end (nee
 
 `test-client` references a BusyTag.Lib checkout at `../../busytag-lib`
 (override with `-p:BusyTagLib=/path/to/BusyTag.Lib.csproj`). Without a port argument
-it finds the device through the library's Linux discovery.
+it finds the device through the library's Linux discovery. Set
+`BUSYTAG_TRACE=<file>` with a Debug build (`dotnet run -c Debug`) to log the
+library's TX/RX lines.
