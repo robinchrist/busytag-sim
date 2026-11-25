@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  BusyTag front view, traced from the vendor's 280x280 avatar (1 unit = 0.5 avatar px).
+  The simulator reads the geometry of #body, #face and #screen (rounded rects) and the
+  LED positions (#led0..#led6) from this file, so they can be adjusted here.
+  #body is the translucent plastic rim; #face the black front; #screen the 240x280 LCD.
+  LEDs sit on the rim centreline: three per side (bottom corner, middle, upper corner)
+  and one at the top centre; none at the bottom (USB connector). Bit order is inferred
+  from the library's police pattern (masks 0-3 / 3-6 share LED 3 = top centre); which
+  side holds 0-2 is a guess: here clockwise from the bottom-left corner.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 352 448" width="352" height="448">
+  <defs>
+    <linearGradient id="plastic" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2c2933"/>
+      <stop offset="0.5" stop-color="#1c1a22"/>
+      <stop offset="1" stop-color="#25222c"/>
+    </linearGradient>
+    <linearGradient id="gloss" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.06"/>
+      <stop offset="0.35" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect id="body" x="0" y="0" width="352" height="448" rx="44" fill="url(#plastic)"/>
+  <rect id="face" x="18" y="18" width="316" height="412" rx="30" fill="#060608"/>
+  <rect id="screen" x="38" y="40" width="276" height="322" rx="20" fill="#000000"/>
+  <rect x="18" y="18" width="316" height="412" rx="30" fill="url(#gloss)"/>
+  <text x="176" y="403" text-anchor="middle" font-family="Noto Sans, DejaVu Sans, sans-serif"
+        font-size="20" letter-spacing="1" fill="#e8e8e8">BUSY TAG</text>
+  <g id="leds" display="none">
+    <circle id="led0" cx="19.3" cy="428.7" r="5"/>
+    <circle id="led1" cx="9.0" cy="224.0" r="5"/>
+    <circle id="led2" cx="19.3" cy="19.3" r="5"/>
+    <circle id="led3" cx="176.0" cy="9.0" r="5"/>
+    <circle id="led4" cx="332.7" cy="19.3" r="5"/>
+    <circle id="led5" cx="343.0" cy="224.0" r="5"/>
+    <circle id="led6" cx="332.7" cy="428.7" r="5"/>
+  </g>
+</svg>
