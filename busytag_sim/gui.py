@@ -15,7 +15,7 @@ from importlib import resources
 
 from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import (QColor, QFont, QImage, QPainter, QPainterPath, QPen,
-                           QRadialGradient)
+                           QRadialGradient, QTransform)
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
 
@@ -162,7 +162,9 @@ class DeviceView(QWidget):
         """The panel, in device pixels: k x k blocks per panel pixel."""
         p.save()
         p.setClipPath(self.geo.screen.path())   # rounded panel corners (SVG units)
-        p.resetTransform()
+        # Back to device pixels (not identity: that would be logical pixels when dpr != 1).
+        dpr = self.devicePixelRatioF()
+        p.setTransform(QTransform.fromScale(1 / dpr, 1 / dpr))
         integer = k >= 1 and k == int(k)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, not integer)
         target = QRect(lcd_x, lcd_y, round(LCD_W * k), round(LCD_H * k))
