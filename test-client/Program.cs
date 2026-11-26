@@ -88,7 +88,7 @@ Check(await device.SetDisplayBrightnessAsync(40), "brightness 40");
 Check(await device.GetDisplayBrightnessAsync() == 40, "read back brightness");
 await Task.Delay(pause);
 Check(await device.SetBarOpacityAsync(100), "bar opacity 100");
-Check(await device.SetToolbarItemAsync(2, true, 1), "toolbar temperature item on");
+Check(await device.SetToolbarItemAsync(1, true, 1), "toolbar temperature item on");
 await Task.Delay(pause);
 
 Check(await device.SetDisplayBrightnessAsync(100), "brightness back to 100");
