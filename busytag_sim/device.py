@@ -1,35 +1,39 @@
-"""Simulated BusyTag state: settings, file storage, display state and the LED engine.
+"""Simulated BusyTag state: configuration, file storage, display, backlight and LEDs.
 
-Behaviour follows a static analysis of firmware v3.0 (see docs/protocol.md).
-Everything here is thread-safe behind one lock; the protocol thread mutates it, the
-LED thread advances patterns, and the GUI reads snapshots.
+Behaviour follows a static analysis of firmware v3.0 (see docs/protocol.md). One lock
+(`lock`) guards the configuration and the LED controller; the display has its own.
+The protocol thread calls in, the LED thread advances the LED timers, the GUI reads
+snapshots.
 """
 from __future__ import annotations
 
 import json
-import math
+import logging
 import os
+import random
 import shutil
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from importlib import resources
 from pathlib import Path
 from typing import Callable
 
-NUM_LEDS = 7
-# Mask bit 7: LEDs outside the mask go dark (AT+SC) or back to the solid-colour
-# frame (pattern lines).
-EXCLUSIVE_BIT = 0x80
-# FAT on a 3 MiB "storage" partition; the exact usable size is not known.
+from .led import PATTERN, SOLID, LedController, Solid, Step
+from .screen import Display, ToolbarData, qr_url
+
+log = logging.getLogger("busytag_sim.device")
+
+# FAT on the 3 MiB "storage" partition; the exact usable size is not known.
 TOTAL_STORAGE = 3_104_768
-MAX_FILENAME = 255
-FADE_TICK = 0.00025      # pattern fade timer: 250 us
-FADE_STEP = 5            # levels per channel per fade step
-ENDLESS = 255            # PP repeat count meaning "until stopped"
+MAX_PATH = 0x7F           # file_rx_entry.path: "/data/<name>" must fit
+BASE_PATH = "/data"
+AP_PASSWORD_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"
+TOKEN_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+# Station MAC of the simulated device; gadget.sh uses the same default as USB serial.
+DEFAULT_MAC = "D4F98D5100A1"
 
 RGB = tuple[int, int, int]
-OFF: RGB = (0, 0, 0)
 
 
 def parse_hex(color: str) -> RGB:
@@ -40,216 +44,245 @@ def parse_hex(color: str) -> RGB:
 
 
 def to_hex(rgb: RGB) -> str:
-    return "%02X%02X%02X" % rgb
-
-
-def led_output(rgb: RGB) -> RGB:
-    """What the LED shows: colours mixing two or more channels are driven at 30%."""
-    if sum(1 for c in rgb if c) >= 2:
-        return (round(rgb[0] * 0.3), round(rgb[1] * 0.3), round(rgb[2] * 0.3))
-    return rgb
+    return "%02X%02X%02X" % tuple(rgb)
 
 
 @dataclass
-class PatternLine:
-    led_bits: int
-    color: str
-    speed: int
-    delay: int
+class Config:
+    """dev_config_t, the persisted configuration (NVS in the firmware).
 
-
-@dataclass
-class Settings:
-    """Persisted device settings (the firmware keeps these in NVS)."""
+    Where the firmware's defaults on a fresh device are not known (they come from a
+    config.json that was not analysed), the values are the simulator's choice.
+    """
     image: str = "def.png"
     brightness: int = 100
-    solid_bits: int = 127
-    solid_color: str = "990000"
-    pattern: list[PatternLine] = field(default_factory=lambda: [
-        PatternLine(127, "1291AF", 100, 0), PatternLine(127, "FF0000", 100, 0)])
-    toolbar: bool = True
     status_messages: bool = False
+    toolbar: bool = True
+    timezone: str = "UTC0"
+    wifi_mode: int = 1
+    ws_url: str = "wss://iot.busytag.com/realtime/ws"
+    registration_url: str = "https://iot.busytag.com/registry/v1/register"
+    setup_url: str = "https://iot.busytag.com/s"
+    device_id: str = ""
+    solid_mask: int = 127
+    solid_color: str = "990000"
+    pattern_enabled: bool = False
+    pattern_repeat: int = 1
+    # None: no custom pattern (AT+PP= then gives ERROR:4)
+    pattern: list[list] | None = field(default_factory=lambda: [
+        [127, "1291AF", 100, 0], [127, "FF0000", 100, 0]])
+    ap_ssid: str = ""
+    ap_password: str = ""
+    sta_ssid: str = ""
+    sta_password: str = ""
+    # Top bar: items 0 Wi-Fi, 1 temperature, 2 clock (firmware's static defaults)
+    item_enabled: list[bool] = field(default_factory=lambda: [True, False, True])
+    item_right: list[bool] = field(default_factory=lambda: [False, False, True])
+    bar_opacity: int = 20
     toolbar_rssi: bool = False
-    bar_opacity: int = 60
-    # id -> (enabled, side); ids 0..2 shown as Wi-Fi, clock, temperature
-    toolbar_items: dict[int, tuple[bool, int]] = field(
-        default_factory=lambda: {0: (True, 0), 1: (True, 1), 2: (False, 1)})
-    wifi_mode: int = 0
-    timezone: str = ""
     power_save: bool = False
-    auto_dim: bool = False
-    dim_after: int = 60      # seconds idle, 1..120 (default unknown)
-    dim_level: int = 5       # backlight level when dimmed, 0..20 (default unknown)
-
-    def to_json(self) -> dict:
-        d = self.__dict__.copy()
-        d["pattern"] = [p.__dict__ for p in self.pattern]
-        d["toolbar_items"] = {str(k): list(v) for k, v in self.toolbar_items.items()}
-        return d
+    dim_enabled: bool = False
+    dim_timeout: int = 30
+    dim_duty: int = 5
 
     @classmethod
-    def from_json(cls, d: dict) -> "Settings":
-        s = cls()
+    def from_json(cls, d: dict) -> "Config":
+        c = cls()
         for k, v in d.items():
-            if k == "pattern":
-                s.pattern = [PatternLine(**p) for p in v]
-            elif k == "toolbar_items":
-                s.toolbar_items = {int(i): (bool(e), int(side)) for i, (e, side) in v.items()}
-            elif hasattr(s, k):
-                setattr(s, k, v)
-        return s
+            if hasattr(c, k):
+                setattr(c, k, v)
+        return c
+
+    def steps(self) -> list[Step] | None:
+        if self.pattern is None:
+            return None
+        return [Step(m & 0xFF, parse_hex(col), t, dl) for m, col, t, dl in self.pattern]
+
+    def set_steps(self, steps: list[Step] | None) -> None:
+        self.pattern = None if steps is None else [
+            [s.led_mask, to_hex(s.color), s.ticks, s.delay_ms] for s in steps]
+
+    def solid(self) -> Solid:
+        return Solid(self.solid_mask & 0xFFFF, parse_hex(self.solid_color))
 
 
-class LedEngine:
-    """Solid colour and pattern playback for the 7 LEDs, timed like firmware v3.0.
-
-    A pattern line moves each channel of the masked LEDs towards its colour by up to
-    5 levels every (speed + 1) x 250 us, so speed is a fade *rate*. Its delay (ms)
-    starts with the line and overlaps the fade; the next line starts once both the
-    fade and the delay are done.
-    """
+class Backlight:
+    """display_brightness: PWM duty 0..100 and idle dimming."""
 
     def __init__(self):
-        self.leds: list[RGB] = [OFF] * NUM_LEDS
-        self.base: list[RGB] = [OFF] * NUM_LEDS   # frame set by the last AT+SC
-        self.playing = False
-        self.repeat = 0
-        self._lines: list[PatternLine] = []
-        self._pass = 0
-        self._index = 0
-        self._start = 0.0
-        self._from: list[RGB] = []
-        self._to: list[RGB] = []
+        self.duty = 100
+        self.dim_enabled = False
+        self.dim_duty = 5
+        self.dim_timeout = 30.0
+        self.dimmed = False
+        self.last_activity = time.monotonic()
 
-    def set_solid(self, bits: int, color: RGB) -> None:
-        out = list(self.leds)
-        for i in range(NUM_LEDS):
-            if bits & (1 << i):
-                out[i] = color
-            elif bits & EXCLUSIVE_BIT:
-                out[i] = OFF
-        self.leds = out
-        self.base = list(out)
+    def set(self, duty: int) -> None:
+        self.dimmed = False
+        self.duty = duty
+        self.last_activity = time.monotonic()
 
-    def revert(self) -> None:
-        self.playing = False
-        self.leds = list(self.base)
+    def activity(self) -> None:
+        self.last_activity = time.monotonic()
+        self.dimmed = False
 
-    def start(self, lines: list[PatternLine], repeat: int, now: float) -> None:
-        self._lines = list(lines)
-        self.repeat = repeat
-        self.playing = True
-        self._pass = 0
-        self._begin(0, now)
+    def set_dim_enabled(self, on: bool) -> None:
+        self.dim_enabled = on
+        self.last_activity = time.monotonic()
+        if not on:
+            self.dimmed = False
 
-    def _begin(self, index: int, now: float) -> None:
-        self._index = index
-        self._start = now
-        line = self._lines[index]
-        color = parse_hex(line.color)
-        self._from = list(self.leds)
-        self._to = [color if line.led_bits & (1 << i)
-                    else self.base[i] if line.led_bits & EXCLUSIVE_BIT
-                    else self.leds[i]
-                    for i in range(NUM_LEDS)]
+    def set_dim_timeout(self, seconds: int) -> None:
+        self.dim_timeout = float(seconds)
+        self.last_activity = time.monotonic()
 
-    def _line_times(self, line: PatternLine) -> tuple[float, float]:
-        """(fade duration, total line duration) in seconds."""
-        delta = max((abs(b - a) for c0, c1 in zip(self._from, self._to)
-                     for a, b in zip(c0, c1)), default=0)
-        fade = math.ceil(delta / FADE_STEP) * (max(line.speed, 0) + 1) * FADE_TICK
-        return fade, max(fade, max(line.delay, 0) / 1000.0)
-
-    def tick(self, now: float) -> bool:
-        """Advance playback; returns True when the pattern has just finished."""
-        if not self.playing:
-            return False
-        while True:
-            line = self._lines[self._index]
-            _, total = self._line_times(line)
-            t = now - self._start
-            move = int(t / ((max(line.speed, 0) + 1) * FADE_TICK)) * FADE_STEP
-
-            def step(a: int, b: int) -> int:
-                return b if abs(b - a) <= move else a + (move if b > a else -move)
-
-            self.leds = [(step(c0[0], c1[0]), step(c0[1], c1[1]), step(c0[2], c1[2]))
-                         for c0, c1 in zip(self._from, self._to)]
-            if t < total:
-                return False
-            nxt = self._index + 1
-            if nxt >= len(self._lines):
-                self._pass += 1
-                if self.repeat != ENDLESS and self._pass >= self.repeat:
-                    self.revert()
-                    return True
-                nxt = 0
-            end = self._start + total
-            self._begin(nxt, end if now - end < 1.0 else now)
+    def level(self) -> int:
+        """Current PWM duty, after display_brightness_dim_tick."""
+        if (self.dim_enabled and not self.dimmed and self.dim_duty < self.duty
+                and time.monotonic() - self.last_activity >= self.dim_timeout):
+            self.dimmed = True
+        return self.dim_duty if self.dimmed else self.duty
 
 
 @dataclass
 class Snapshot:
-    leds: list[RGB]          # as shown (30% rule applied)
-    image: str
-    image_version: int
-    display_mode: str        # "image" | "color" | "qr"
-    fill_color: RGB
-    receiving: tuple[str, int] | None
-    backlight: int           # effective backlight, 0..100
-    toolbar: bool
-    bar_opacity: int
-    toolbar_items: dict[int, tuple[bool, int]]
+    leds: list[RGB]          # strip output (3/5 rule applied)
+    lcd_version: int
+    lcd: bytes               # 240x280 RGB565, native byte order
+    backlight: int           # PWM duty 0..100
     playing: bool
-    storage_dir: Path
+    image: str
+
+
+@dataclass
+class LocalServer:
+    """local_server_config (RAM only): port, running, auth_required, auth_token."""
+    port: int = 80
+    running: bool = False
+    auth_required: bool = True
+    token: str = field(default_factory=lambda: "".join(
+        random.choice(TOKEN_CHARS) for _ in range(32)))
 
 
 class Device:
-    def __init__(self, storage: Path, name: str, firmware: str):
+    def __init__(self, storage: Path, firmware: str, mac: str = DEFAULT_MAC):
         self.lock = threading.RLock()
-        self.name = name
+        # One station MAC gives the USB serial number, AT+GID and the device name
+        # (usb_cdc_get_mac_address_str / usb_cdc_get_device_name).
+        self.mac = mac.upper()
+        self.name = "busytag-" + self.mac[6:]
         self.firmware = firmware
         self.storage = storage
         self.files_dir = storage / "files"
         self.files_dir.mkdir(parents=True, exist_ok=True)
         self._state_file = storage / "state.json"
-        self.settings = self._load()
-        self.engine = LedEngine()
-        self.engine.set_solid(self.settings.solid_bits, parse_hex(self.settings.solid_color))
-        self.image_version = 0
-        # Not persisted by the firmware:
-        self.display_mode = "image"
-        self.fill_color: RGB = (0xFF, 0xFF, 0xFF)
-        self.download_progress = False
-        self.receiving: tuple[str, int] | None = None
-        self.last_input = time.monotonic()
-        # Called (outside the lock) with event lines such as "+evn:PP,0".
-        self.on_event: Callable[[str], None] = lambda line: None
+        self.config = self._load()
+        # Called with event text such as "PP,0" (sent as "+evn:PP,0").
+        self.on_event: Callable[[str], None] = lambda text: None
+        self.temperature = 34.5
+        self._boot()
+
+    # -- boot ----------------------------------------------------------------------
+
+    def _init_defaults(self) -> None:
+        """dev_config_init_defaults: identity and the default access point, saved."""
+        c = self.config
+        changed = False
+        if not c.device_id:
+            c.device_id = self.mac
+            changed = True
+        if not c.ap_ssid:
+            c.ap_ssid = self.name
+            c.ap_password = "".join(random.choice(AP_PASSWORD_CHARS) for _ in range(12))
+            changed = True
+        if changed:
+            self.save()
+
+    def reboot(self, factory_reset: bool = False) -> None:
+        """AT+RST / AT+FR: restart; a factory reset also formats storage and erases NVS."""
+        self.display.stop_decoder()
+        if factory_reset:
+            self.format()
+            with self.lock:
+                self.config = Config()
+            self.save()
+        self._boot()
+
+    def _boot(self) -> None:
+        self._init_defaults()
         if not any(self.files_dir.iterdir()):
             default = resources.files("busytag_sim") / "assets" / "def.png"
             with resources.as_file(default) as src:
                 shutil.copy(src, self.files_dir / "def.png")
+        c = self.config
+        self.fill_color: RGB = (0xFF, 0xFF, 0xFF)   # AT+DC? before any AT+DC= (Guess)
+        self.download_progress = False
+        self.last_error = 0
+        self.wifi_mode = c.wifi_mode                 # runtime mode (wifi_manager)
+        self.local_server = LocalServer(running=c.wifi_mode in (2, 3))
+        self.backlight = Backlight()
+        self.display = Display(self._toolbar_data)
+        with self.lock:
+            self.leds = LedController(self._mode_hook, self._color_hook)
+        os.environ["TZ"] = c.timezone
+        time.tzset()
+        bl = self.backlight
+        bl.set(c.brightness)
+        bl.dim_enabled = c.dim_enabled
+        bl.dim_duty = c.dim_duty
+        bl.dim_timeout = float(c.dim_timeout)
+        d = self.display
+        d.toolbar_enabled = c.toolbar
+        d.item_enabled = [bool(x) for x in c.item_enabled]
+        d.item_right = [bool(x) for x in c.item_right]
+        d.opacity = c.bar_opacity
+        d.rssi_enabled = c.toolbar_rssi
+        d.status_messages_enabled = c.status_messages
+        # LEDs: pattern installed, solid colour shown at once, mode solid.
+        with self.lock:
+            self.leds.set_pattern(c.steps() or [])
+            self.leds.mode = SOLID
+            self.leds.set_solid_color_immediate(c.solid())
+        # Restore the saved image, else the first displayable one, else white.
+        if not self.display.start(self.files_dir / c.image):
+            first = next((n for n, _ in self.list_files()
+                          if n.lower().endswith((".png", ".gif"))), None)
+            if first is None or not self.display.start(self.files_dir / first):
+                self.display.clear_white()
 
-    # -- persistence ---------------------------------------------------------
+    def _toolbar_data(self) -> ToolbarData:
+        # No Wi-Fi in the simulator: the link is never up.
+        return ToolbarData(temp_c=int(self.temperature))
 
-    def _load(self) -> Settings:
+    # -- events --------------------------------------------------------------------
+
+    def _mode_hook(self, enable: int) -> None:
+        self.on_event(f"PP,{enable}")
+
+    def _color_hook(self, solid: Solid) -> None:
+        self.on_event("SC,%d,%s" % (solid.led_mask, to_hex(solid.color)))
+
+    # -- persistence ---------------------------------------------------------------
+
+    def _load(self) -> Config:
         try:
-            return Settings.from_json(json.loads(self._state_file.read_text()))
+            return Config.from_json(json.loads(self._state_file.read_text()))
         except (OSError, ValueError, TypeError):
-            return Settings()
+            return Config()
 
     def save(self) -> None:
         with self.lock:
-            data = json.dumps(self.settings.to_json(), indent=2)
+            data = json.dumps(asdict(self.config), indent=2)
         tmp = self._state_file.with_suffix(".tmp")
         tmp.write_text(data)
         os.replace(tmp, self._state_file)
 
-    # -- files ---------------------------------------------------------------
+    # -- files ---------------------------------------------------------------------
 
     def file_path(self, name: str) -> Path | None:
-        """Path for a device file name, or None if the name is not a plain file name."""
-        if not name or len(name) > MAX_FILENAME or "/" in name or name in (".", ".."):
+        """Path for a device file name, or None if it is not a plain file name."""
+        if (not name or "/" in name or name in (".", "..")
+                or len(BASE_PATH) + 1 + len(name.encode()) > MAX_PATH - 1):
             return None
         return self.files_dir / name
 
@@ -257,136 +290,69 @@ class Device:
         return sorted((p.name, p.stat().st_size) for p in self.files_dir.iterdir()
                       if p.is_file() and not p.name.startswith("."))
 
+    def used_space(self) -> int:
+        return sum(size for _, size in self.list_files())
+
     def free_space(self) -> int:
-        return max(0, TOTAL_STORAGE - sum(size for _, size in self.list_files()))
-
-    def write_file(self, name: str, data: bytes) -> None:
-        path = self.file_path(name)
-        assert path is not None
-        tmp = path.with_name("." + name + ".part")
-        tmp.write_bytes(data)
-        os.replace(tmp, path)
-        with self.lock:
-            if name == self.settings.image:
-                self.image_version += 1
-
-    def is_displayed(self, name: str) -> bool:
-        with self.lock:
-            return self.display_mode == "image" and name == self.settings.image
-
-    def delete_file(self, name: str) -> str:
-        """Returns "" on success, else an ERROR code."""
-        path = self.file_path(name)
-        if path is None or not path.is_file():
-            return "3"
-        with self.lock:
-            if name == self.settings.image:
-                return "0"  # firmware refuses to delete the displayed file
-        path.unlink()
-        return ""
+        return max(0, TOTAL_STORAGE - self.used_space())
 
     def format(self) -> None:
         for p in self.files_dir.iterdir():
             p.unlink()
-        with self.lock:
-            self.image_version += 1
 
-    # -- display -------------------------------------------------------------
+    def is_displayed(self, name: str) -> bool:
+        path = self.file_path(name)
+        return path is not None and self.display.current_path == str(path)
+
+    # -- display -------------------------------------------------------------------
 
     def show(self, name: str) -> bool:
-        path = self.file_path(name)
-        if path is None or not path.is_file():
+        if not self.display.start(self.files_dir / name):
             return False
+        self.backlight.activity()
         with self.lock:
-            self.settings.image = name
-            self.display_mode = "image"
-            self.image_version += 1
+            self.config.image = name
         self.save()
         return True
 
-    def fill(self, rgb: RGB) -> None:
-        """AT+DC: stop the image and fill the panel with one colour."""
-        with self.lock:
-            self.fill_color = rgb
-            self.display_mode = "color"
+    def show_ap_qr(self) -> bool:
+        """wifi_qr_show_ap_qr: only in AP or AP+STA mode."""
+        c = self.config
+        if self.wifi_mode not in (2, 3) or not c.ap_ssid:
+            return False
+        url = qr_url(c.setup_url, c.device_id, c.ap_ssid, c.ap_password, self.name,
+                     self.firmware)
+        self.display.show_qr(url, f"SSID: {c.ap_ssid}\nPassword: {c.ap_password}\n"
+                                  "IP: 192.168.4.1")
+        return True
 
-    def show_qr(self, on: bool) -> None:
-        with self.lock:
-            if on:
-                self.display_mode = "qr"
-            elif self.display_mode == "qr":
-                self.display_mode = "image"
-                self.image_version += 1
+    def hide_qr(self) -> None:
+        """AT+QR=0 with a QR shown: restore the configured image, else white."""
+        self.display.qr_displayed = False
+        image = self.config.image
+        if not image or not self.display.start(self.files_dir / image):
+            self.display.clear_white()
 
-    def input_activity(self) -> None:
-        self.last_input = time.monotonic()  # any USB input wakes a dimmed backlight
+    # -- LEDs ----------------------------------------------------------------------
 
-    def backlight(self) -> int:
-        with self.lock:
-            s = self.settings
-            idle = time.monotonic() - self.last_input
-            if s.auto_dim and idle >= s.dim_after and s.dim_level < s.brightness:
-                return s.dim_level
-            return s.brightness
+    def run_toolbar_task(self, stop: threading.Event) -> None:
+        """toolbar_refresh_task: every 3 s (survives reboots, which replace the display)."""
+        while not stop.wait(3.0):
+            self.display.toolbar_task_tick()
 
-    # -- LEDs ----------------------------------------------------------------
+    def run_led_thread(self, stop: threading.Event) -> None:
+        while not stop.wait(0.004):
+            with self.lock:
+                self.leds.advance(time.monotonic())
 
-    def set_solid(self, bits: int, color: str) -> None:
-        rgb = parse_hex(color)
-        events = []
-        with self.lock:
-            if self.engine.playing:
-                self.engine.playing = False
-                events.append("+evn:PP,0")
-            self.settings.solid_bits = bits
-            self.settings.solid_color = to_hex(rgb)
-            self.engine.set_solid(bits, rgb)
-        self.save()
-        for e in events:
-            self.on_event(e)
-
-    def set_pattern(self, lines: list[PatternLine]) -> None:
-        """Replace the stored pattern (persisted); a running one is stopped."""
-        with self.lock:
-            self.settings.pattern = list(lines)
-            if self.engine.playing:
-                self.engine.revert()
-        self.save()
-
-    def play(self, allow: bool, repeat: int) -> None:
-        events = []
-        with self.lock:
-            if allow and repeat > 0:
-                self.engine.start(self.settings.pattern, repeat, time.monotonic())
-                events.append("+evn:PP,1")
-            elif self.engine.playing:
-                # PP=0 (or a count of 0) jumps straight back to the solid colour.
-                self.engine.revert()
-                events += self._revert_events()
-        for e in events:
-            self.on_event(e)
-
-    def _revert_events(self) -> list[str]:
-        s = self.settings
-        return ["+evn:PP,0", f"+evn:SC,{s.solid_bits},{s.solid_color}"]
-
-    def tick(self) -> None:
-        events = []
-        with self.lock:
-            if self.engine.tick(time.monotonic()):
-                events = self._revert_events()
-        for e in events:
-            self.on_event(e)
+    def leds_now(self) -> None:
+        """Catch the LED timers up before a command acts on the controller."""
+        self.leds.advance(time.monotonic())
 
     def snapshot(self) -> Snapshot:
-        backlight = self.backlight()
+        version, lcd = self.display.snapshot()
         with self.lock:
-            s = self.settings
-            return Snapshot([led_output(c) for c in self.engine.leds], s.image,
-                            self.image_version, self.display_mode, self.fill_color,
-                            self.receiving, backlight, s.toolbar, s.bar_opacity,
-                            dict(s.toolbar_items), self.engine.playing, self.files_dir)
-
-    def run_led_thread(self, stop: threading.Event, hz: float = 100.0) -> None:
-        while not stop.wait(1.0 / hz):
-            self.tick()
+            leds = self.leds.output()
+            playing = self.leds.mode == PATTERN and self.leds.running()
+            image = self.config.image
+        return Snapshot(leds, version, lcd, self.backlight.level(), playing, image)

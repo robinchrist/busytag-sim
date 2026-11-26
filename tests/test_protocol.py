@@ -11,7 +11,7 @@ import tty
 import unittest
 from pathlib import Path
 
-from busytag_sim.device import Device, LedEngine, PatternLine, led_output
+from busytag_sim.device import Device
 from busytag_sim.protocol import Protocol
 
 
@@ -22,7 +22,7 @@ class ProtocolTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.master, slave = os.openpty()
         tty.setraw(self.master)
-        self.dev = Device(Path(self.tmp.name), "busytag-5100A1", "3.0")
+        self.dev = Device(Path(self.tmp.name), "3.0")
         self.proto = Protocol(self.dev, os.ttyname(slave), flash_speed=1024 * 1024,
                               wis_events=self.wis_events)
         os.close(slave)
@@ -48,7 +48,7 @@ class ProtocolTest(unittest.TestCase):
                 out += os.read(self.master, 65536)
         return out
 
-    def cmd(self, line: str, until=b"OK\r\n", **kw) -> str:
+    def cmd(self, line: str, until=b"\r\n", **kw) -> str:
         os.write(self.master, (line + "\n").encode())
         return self.read(until, **kw).decode("utf-8", "replace")
 
@@ -56,7 +56,7 @@ class ProtocolTest(unittest.TestCase):
         return self.cmd(line, until=b"\r\n").strip()
 
     def upload(self, name: str, data: bytes) -> str:
-        self.assertEqual(self.cmd(f"AT+UF={name},{len(data)}", until=b">"), ">")
+        self.assertEqual(self.cmd(f"AT+UF={name},{len(data)}"), ">\r\n")
         os.write(self.master, data[:-1])
         os.write(self.master, data[-1:])
         return self.read(b"OK\r\n", timeout=5).decode()
@@ -64,19 +64,29 @@ class ProtocolTest(unittest.TestCase):
 
 class Basics(ProtocolTest):
     def test_connect_sequence(self):
-        self.assertEqual(self.cmd("AT+GDN"), "+DN:busytag-5100A1\r\nOK\r\n")
-        self.assertIn("+FV:3.0", self.cmd("AT+GFV"))
-        self.assertIn("+HV:2.0", self.cmd("AT+GHV"))
-        self.assertIn("+SP:def.png", self.cmd("AT+SP?"))
-        self.assertIn("+SC:127,990000", self.cmd("AT+SC?"))
-        self.assertIn("+DB:100", self.cmd("AT+DB?"))
-        self.assertTrue(self.cmd("AT+TZ=CET-1CEST,M3.5.0,M10.5.0/3").endswith("OK\r\n"))
-        self.assertRegex(self.cmd("AT+GFL"), r"^\+FL:def\.png,png,\d+\r\nOK\r\n$")
+        # single-line queries: the "+TAG:" line only, no OK
+        self.assertEqual(self.cmd("AT+GDN"), "+DN:busytag-5100A1\r\n")
+        self.assertEqual(self.cmd("AT+GFV"), "+FV:3.0\r\n")
+        self.assertEqual(self.cmd("AT+GHV"), "+HV:2.0\r\n")
+        self.assertEqual(self.cmd("AT+SP?"), "+SP:def.png\r\n")
+        self.assertEqual(self.cmd("AT+SC?"), "+SC:127,990000\r\n")
+        self.assertEqual(self.cmd("AT+DB?"), "+DB:100\r\n")
+        self.assertEqual(self.cmd("AT+TZ=CET-1CEST,M3.5.0,M10.5.0/3"), "OK\r\n")
+        self.assertRegex(self.cmd("AT+GFL", until=b"OK\r\n"), r"^\+FL:def\.png,png,\d+\r\nOK\r\n$")
+
+    def test_dispatcher(self):
+        self.assertEqual(self.cmd("at+gdn"), "+DN:busytag-5100A1\r\n")   # upper-cased
+        self.assertEqual(self.cmd("AT+GDN?"), "ERROR:1\r\n")              # no args allowed
+        self.assertEqual(self.cmd("AT+DB"), "ERROR:1\r\n")                # needs ? or =
+        self.assertEqual(self.cmd(""), "ERROR:1\r\n")
+        self.assertEqual(self.cmd("AT"), "OK\r\n")
+        self.assertEqual(self.cmd("AT+DB=50x"), "OK\r\n")                 # sscanf
+        self.assertEqual(self.cmd("AT+GLEC"), "+LEC:1\r\n")
 
     def test_storage_consistent(self):
-        tss = int(self.cmd("AT+GTSS").split(":")[1].split()[0])
-        fss = int(self.cmd("AT+GFSS").split(":")[1].split()[0])
-        size = int(self.cmd("AT+GFL").split(",")[2].split()[0])
+        tss = int(self.cmd("AT+GTSS").split(":")[1])
+        fss = int(self.cmd("AT+GFSS").split(":")[1])
+        size = int(self.cmd("AT+GFL", until=b"OK\r\n").split(",")[2].split()[0])
         self.assertEqual(tss - fss, size)  # the library formats the disk otherwise
         self.assertLess(tss, 3 * 1024 * 1024)
 
@@ -85,17 +95,24 @@ class Basics(ProtocolTest):
         self.assertEqual(self.error("AT+DB=101"), "ERROR:2")
         self.assertEqual(self.error("AT+SC=nonsense"), "ERROR:2")
         self.assertEqual(self.error("AT+UF=x.png,0"), "ERROR:2")
+        self.assertEqual(self.error("AT+UF=a,b.png,10"), "ERROR:2")
         self.assertEqual(self.error(f"AT+UF=x.png,{0x100000}"), "ERROR:4")
         self.assertEqual(self.error(f"AT+UF=fw.bin,{0x200000}"), "ERROR:4")  # .bin: 2 MiB
         self.assertEqual(self.error("AT+SP=nope.png"), "ERROR:3")
-        self.assertEqual(self.error("AT+DF=def.png"), "ERROR:0")
+        self.assertEqual(self.error("AT+SP="), "ERROR:2")
+        self.assertEqual(self.error("AT+TZ="), "ERROR:2")
+        self.assertEqual(self.error("AT+TBI=3,1,1"), "ERROR:2")
+        self.assertEqual(self.error("AT+GCAK"), "ERROR:10")
+        self.assertEqual(self.error("AT+UMSA"), "ERROR:1")      # not in firmware 3.0
 
     def test_no_space(self):
         self.dev.free_space = lambda: 1000
-        self.assertEqual(self.error("AT+UF=x.png,2000"), "ERROR:7")
+        self.assertEqual(self.cmd("AT+UF=x.png,2000", until=b"ERROR:7\r\n"),
+                         "+log:Storage full: 1000/%d bytes free\r\nERROR:7\r\n"
+                         % (1000 + self.dev.used_space()))
         # an existing file of the same name counts as reclaimable
         size = (self.dev.files_dir / "def.png").stat().st_size
-        self.assertEqual(self.cmd(f"AT+UF=def.png,{size + 900}", until=b">"), ">")
+        self.assertEqual(self.cmd(f"AT+UF=def.png,{size + 900}"), ">\r\n")
 
     def test_second_instance_refused(self):
         self.proto.lock()
@@ -105,22 +122,35 @@ class Basics(ProtocolTest):
 
 class Files(ProtocolTest):
     def test_upload_download_show(self):
-        data = bytes(range(256)) * 4  # 1024: ends on a 64-byte packet boundary
-        self.assertEqual(self.upload("t.gif", data), "\r\nOK\r\n")  # v3.0: no WIS events
-        self.assertEqual((self.dev.files_dir / "t.gif").read_bytes(), data)
-        os.write(self.master, b"AT+GF=t.gif\r\n")
-        header = b"+GF:t.gif,1024\r\n\r\n"
-        self.assertEqual(self.read(size=len(header) + 1024), header + data)
-        self.assertEqual(self.cmd("AT+SP=t.gif"), "+evn:SP,t.gif\r\nOK\r\n")
-        self.assertEqual(self.dev.snapshot().image, "t.gif")
+        data = (self.dev.files_dir / "def.png").read_bytes()
+        self.assertEqual(self.upload("t.png", data), "\r\nOK\r\n")  # v3.0: no WIS events
+        self.assertEqual((self.dev.files_dir / "t.png").read_bytes(), data)
+        os.write(self.master, b"AT+GF=t.png\r\n")
+        header = b"+GF:t.png,%d\r\n\r\n" % len(data)
+        self.assertEqual(self.read(size=len(header) + len(data)), header + data)
+        self.assertEqual(self.cmd("AT+SP=t.png", until=b"SP,t.png\r\n\r\n"),
+                         "OK\r\n+evn:SP,t.png\r\n\r\n")
+        self.assertEqual(self.dev.snapshot().image, "t.png")
+
+    def test_only_png_and_gif_shown(self):
+        self.upload("x.jpg", b"\xff\xd8\xff")
+        self.assertEqual(self.error("AT+SP=x.jpg"), "ERROR:3")
+        self.assertIn("+PL:def.png,", self.cmd("AT+GPL", until=b"OK\r\n"))
+        self.assertNotIn("x.jpg", self.cmd("AT+GPL", until=b"OK\r\n"))
+
+    def test_delete_displayed_file(self):
+        self.assertEqual(self.cmd("AT+DF=def.png"), "OK\r\n")
+        self.assertFalse((self.dev.files_dir / "def.png").exists())
+        self.assertFalse(self.dev.display.is_running())
 
     def test_overwrite_displayed_file_fails_on_first_chunk(self):
-        self.assertEqual(self.cmd("AT+UF=def.png,20", until=b">"), ">")  # accepted...
+        self.assertEqual(self.cmd("AT+UF=def.png,20"), ">\r\n")         # accepted...
         os.write(self.master, b"0123456789")
-        self.assertEqual(self.read(b"\r\n"), b"ERROR:3\r\n")              # ...fails on data
-        os.write(self.master, b"0123456789")                            # rest is discarded
-        self.assertEqual(self.read(b"\r\n", timeout=0.3), b"")
-        self.assertTrue(self.cmd("AT+GDN").endswith("OK\r\n"))
+        self.assertEqual(self.read(b"ERROR:3\r\n"), b"\r\nERROR:3\r\n")
+        time.sleep(0.05)
+        os.write(self.master, b"0123456789")       # the rest is parsed as a command
+        self.assertEqual(self.read(b"\r\n"), b"ERROR:1\r\n")
+        self.assertEqual(self.cmd("AT+GDN"), "+DN:busytag-5100A1\r\n")
         self.assertNotEqual((self.dev.files_dir / "def.png").stat().st_size, 20)
 
     def test_flash_speed_limits_upload(self):
@@ -129,15 +159,17 @@ class Files(ProtocolTest):
         self.assertTrue(self.upload("big.png", bytes(10 * 1024)).endswith("OK\r\n"))
         self.assertGreaterEqual(time.monotonic() - t0, 0.45)
 
-    def test_receiving_shown(self):
-        self.proto.flash_speed = 10 * 1024
-        self.assertEqual(self.cmd("AT+UF=r.png,4096", until=b">"), ">")
-        os.write(self.master, bytes(2048))
-        time.sleep(0.1)
-        self.assertEqual(self.dev.snapshot().receiving, ("r.png", 50))
-        os.write(self.master, bytes(2048))
-        self.read(b"OK\r\n", timeout=2)
-        self.assertIsNone(self.dev.snapshot().receiving)
+    def test_receiving_status(self):
+        self.cmd("AT+SM=1")
+        self.proto.flash_speed = 4 * 1024
+        self.assertEqual(self.cmd("AT+UF=r.png,4096"), ">\r\n")
+        self.assertEqual(self.dev.display.status_line1, "Receive ready: r.png")
+        os.write(self.master, bytes(3072))
+        time.sleep(0.2)
+        self.assertRegex(self.dev.display.status_line1, r"^Receiving: r\.png \(\d+%\)")
+        os.write(self.master, bytes(1024))
+        self.read(b"OK\r\n", timeout=3)
+        self.assertFalse(self.dev.display.has_status_text())
 
 
 class WisEvents(ProtocolTest):
@@ -146,119 +178,190 @@ class WisEvents(ProtocolTest):
     def test_wis_option(self):
         out = self.upload("w.png", bytes(100))
         out += self.read(b"WIS,0").decode()
-        self.assertIn("+evn:WIS,1\r\nOK\r\n", out)
+        self.assertIn("+evn:WIS,1\r\n", out)
         self.assertIn("+evn:WIS,0", out)
 
 
 class Display(ProtocolTest):
-    def test_fill_and_back(self):
-        self.assertEqual(self.cmd("AT+DC?"), "+DC:FFFFFF\r\nOK\r\n")
+    def test_fill(self):
+        self.assertEqual(self.cmd("AT+DC?"), "+DC:FFFFFF\r\n")
         self.assertEqual(self.cmd("AT+DC=102030"), "OK\r\n")
-        snap = self.dev.snapshot()
-        self.assertEqual((snap.display_mode, snap.fill_color), ("color", (0x10, 0x20, 0x30)))
-        self.assertEqual(self.cmd("AT+DC?"), "+DC:102030\r\nOK\r\n")
-        self.cmd("AT+SP=def.png")
-        self.assertEqual(self.dev.snapshot().display_mode, "image")
+        self.assertEqual(self.cmd("AT+DC?"), "+DC:102030\r\n")
+        lcd = self.dev.display.lcd
+        expected = (0x10 * 31 + 127) // 255 << 11 | (0x20 * 63 + 127) // 255 << 5 | (
+            0x30 * 31 + 127) // 255
+        self.assertEqual(set(lcd), {expected})        # bar and status box overwritten
+        self.assertFalse(self.dev.display.is_running())
 
-    def test_qr(self):
-        self.assertEqual(self.cmd("AT+QR=1"), "+QR:1\r\nOK\r\n")
-        self.assertEqual(self.dev.snapshot().display_mode, "qr")
-        self.cmd("AT+QR=0")
-        self.assertEqual(self.dev.snapshot().display_mode, "image")
+    def test_qr_needs_ap_mode(self):
+        self.assertEqual(self.cmd("AT+QR=1"), "ERROR:0\r\n")
+        self.cmd("AT+WM=2")
+        self.assertEqual(self.cmd("AT+QR=1", timeout=3), "OK\r\n")
+        self.assertEqual(self.cmd("AT+QR?"), "+QR:1\r\n")
+        self.assertEqual(self.cmd("AT+QR=0"), "OK\r\n")
+        self.assertEqual(self.cmd("AT+QR?"), "+QR:0\r\n")
+        self.assertTrue(self.dev.display.is_running())   # image restored
 
     def test_auto_dim(self):
-        self.assertEqual(self.cmd("AT+DDC=1,3"), "+DDC:1,3\r\nOK\r\n")
+        self.assertEqual(self.cmd("AT+DDC=1,3"), "OK\r\n")
+        self.assertEqual(self.cmd("AT+DDC?"), "+DDC:1,3\r\n")
         self.assertEqual(self.error("AT+DDC=0,3"), "ERROR:2")
-        self.assertEqual(self.cmd("AT+DD=1"), "+DD:1\r\nOK\r\n")
+        self.assertEqual(self.cmd("AT+DD=1"), "OK\r\n")
         self.assertEqual(self.dev.snapshot().backlight, 100)
         time.sleep(1.1)
         self.assertEqual(self.dev.snapshot().backlight, 3)
         self.cmd("AT+GDN")  # input wakes it
         self.assertEqual(self.dev.snapshot().backlight, 100)
 
+    def test_toolbar_items(self):
+        self.assertEqual(self.cmd("AT+TBI?", until=b"OK\r\n"),
+                         "+TBI:0,1,0\r\n+TBI:1,0,0\r\n+TBI:2,1,1\r\nOK\r\n")
+        self.assertEqual(self.cmd("AT+TBI=1,1,1"), "OK\r\n")
+        self.assertEqual(self.dev.display.item_enabled, [True, True, True])
+
     def test_power_save(self):
-        self.assertEqual(self.cmd("AT+PS=1"), "+PS:1\r\nOK\r\n")
-        self.assertEqual(self.cmd("AT+PS?"), "+PS:1\r\nOK\r\n")
+        self.assertEqual(self.cmd("AT+PS=1"), "OK\r\n")
+        self.assertEqual(self.cmd("AT+PS?"), "+PS:1\r\n")
         self.assertEqual(self.error("AT+PS=2"), "ERROR:2")
 
 
 class Leds(ProtocolTest):
-    def test_solid_and_mask(self):
-        self.cmd("AT+SC=127,000000")
-        self.cmd("AT+SC=15,0000FF")
+    def test_solid_events_and_mask(self):
+        self.assertEqual(self.cmd("AT+SC=127,000000", until=b"OK\r\n"),
+                         "+evn:PP,0\r\n+evn:SC,127,000000\r\nOK\r\n")
+        self.cmd("AT+SC=15,0000FF", until=b"OK\r\n")
         self.assertEqual(self.dev.snapshot().leds, [(0, 0, 255)] * 4 + [(0, 0, 0)] * 3)
-        self.cmd("AT+SC=130,FF0000")  # bit 7: unmasked LEDs off
+        self.cmd("AT+SC=130,FF0000", until=b"OK\r\n")  # bit 7: unmasked LEDs off
         self.assertEqual(self.dev.snapshot().leds, [(0, 0, 0), (255, 0, 0)] + [(0, 0, 0)] * 5)
 
-    def test_mixed_colours_at_30_percent(self):
-        self.assertEqual(led_output((255, 0, 0)), (255, 0, 0))
-        self.assertEqual(led_output((255, 255, 0)), (76, 76, 0))
-        self.cmd("AT+SC=127,FFFFFF")
-        self.assertEqual(self.dev.snapshot().leds[0], (76, 76, 76))
-        self.assertIn("+SC:127,FFFFFF", self.cmd("AT+SC?"))  # stored as sent
+    def test_mixed_colours_at_three_fifths(self):
+        self.cmd("AT+SC=127,FFFFFF", until=b"OK\r\n")
+        self.assertEqual(self.dev.snapshot().leds[0], (153, 153, 153))
+        self.assertEqual(self.cmd("AT+SC?"), "+SC:127,FFFFFF\r\n")  # stored as sent
 
     def test_pattern_receive_and_play(self):
-        self.assertEqual(self.cmd("AT+CP=2", until=b">"), ">")
+        self.assertEqual(self.cmd("AT+CP=2", until=b">\r\n"), "+evn:PP,0\r\n>\r\n")
         os.write(self.master, b"+CP:127,FF0000,5,5\n")
-        self.assertEqual(self.cmd("+CP:127,00FF00,5,5"), "OK\r\n")
-        self.assertIn("+CP:127,FF0000,5,5\r\n+CP:127,00FF00,5,5\r\nOK", self.cmd("AT+CP?"))
-        self.assertIn("OK", self.cmd("AT+PP=1,2", until=b"+evn:PP,1"))
-        # each line: 51 fade steps x 6 ticks x 250 us = 77 ms; 2 passes x 2 lines
-        t0 = time.monotonic()
-        end = self.read(b"+evn:SC", timeout=2).decode()
-        self.assertGreater(time.monotonic() - t0, 0.2)
-        self.assertIn("+evn:PP,0", end)
-        self.assertIn("+evn:SC,127,990000", end)
+        self.assertEqual(self.cmd("+CP:127,00FF00,5,5"), "\r\nOK\r\n")
+        self.assertEqual(self.cmd("AT+CP?", until=b"OK\r\n"),
+                         "+CP:127,FF0000,5,5\r\n+CP:127,00FF00,5,5\r\nOK\r\n")
+        self.assertEqual(self.cmd("AT+PP=1,2", until=b"OK\r\n"),
+                         "+evn:SC,127,990000\r\n+evn:PP,1\r\nOK\r\n")
+        end = self.read(b"+evn:PP,0\r\n", timeout=2).decode()
+        self.assertEqual(end, "+evn:SC,127,990000\r\n+evn:PP,0\r\n")
+        time.sleep(0.3)
         self.assertEqual(self.dev.snapshot().leds, [(0x99, 0, 0)] * 7)
-        self.assertEqual(self.cmd("AT+PP?", until=b"\r\n"), "+PP:0,2\r\n")
+        self.assertEqual(self.cmd("AT+PP?"), "+PP:1,2\r\n")   # config, not engine state
 
     def test_pattern_limits(self):
         self.assertEqual(self.error("AT+CP=40"), "ERROR:4")
-        self.assertEqual(self.cmd("AT+CP=39", until=b">"), ">")
+        self.assertEqual(self.cmd("AT+CP=39", until=b">\r\n"), "+evn:PP,0\r\n>\r\n")
 
-    def test_pp_zero_count_aborts(self):
-        self.cmd("AT+PP=1,255", until=b"+evn:PP,1")
-        self.assertTrue(self.dev.snapshot().playing)
-        out = self.cmd("AT+PP=1,0", until=b"+evn:SC")
-        self.assertIn("+evn:PP,0", out)
-        self.assertFalse(self.dev.snapshot().playing)
+    def test_pp_needs_pattern(self):
+        self.cmd("AT+CP=0", until=b">\r\n")
+        self.assertEqual(self.cmd("x"), "\r\nOK\r\n")      # CP=0 completes on any chunk
+        self.assertEqual(self.error("AT+PP=0,1"), "ERROR:4")
 
     def test_presets(self):
-        lst = self.cmd("AT+GDPL")
+        lst = self.cmd("AT+GDPL", until=b"OK\r\n")
         self.assertEqual(lst.count("+DPL:"), 25)
         self.assertIn("+DPL:1,Police 1", lst)
-        self.assertEqual(self.cmd("AT+DP=1"), "OK\r\n")
-        self.assertIn("+CP:120,FF0000,5,50", self.cmd("AT+CP?"))
+        self.assertEqual(self.cmd("AT+DP=0"), "OK\r\n")
+        self.assertIn("+CP:127,080010,120,10", self.cmd("AT+CP?", until=b"OK\r\n"))
         self.assertFalse(self.dev.snapshot().playing)  # DP does not start playback
         self.assertEqual(self.error("AT+DP=25"), "ERROR:2")
 
     def test_cpd(self):
-        self.assertEqual(self.cmd(r"AT+CPD=+CP:1,FF0000,0,100\r+CP:2,00FF00,0,100"), "OK\r\n")
-        self.assertIn("+CP:1,FF0000,0,100\r\n+CP:2,00FF00,0,100\r\nOK", self.cmd("AT+CP?"))
-        self.assertEqual(self.error("AT+CPD=junk"), "ERROR:2")
+        self.assertEqual(self.cmd(r"AT+CPD=+CP:1,FF0000,0,100\r+CP:2,00FF00,0,100",
+                                  until=b"OK\r\n"), "+evn:PP,0\r\nOK\r\n")
+        self.assertEqual(self.cmd("AT+CP?", until=b"OK\r\n"),
+                         "+CP:1,FF0000,0,100\r\n+CP:2,00FF00,0,100\r\nOK\r\n")
+        self.assertEqual(self.cmd("AT+CPD=junk", until=b"ERROR:2\r\n"), "+evn:PP,0\r\nERROR:2\r\n")
 
 
-class Engine(unittest.TestCase):
-    def test_fade_rate_and_delay(self):
-        e = LedEngine()
-        e.set_solid(127, (0, 0, 0))
-        # speed 3: 5 levels per (3+1) x 250 us = 1 ms -> 255 levels in 51 ms; delay 200 ms
-        e.start([PatternLine(1, "FF0000", 3, 200)], 1, now=0.0)
-        e.tick(0.010)
-        self.assertEqual(e.leds[0], (50, 0, 0))
-        e.tick(0.060)
-        self.assertEqual(e.leds[0], (255, 0, 0))
-        self.assertFalse(e.tick(0.150))   # fade done, delay still running
-        self.assertTrue(e.tick(0.201))    # one pass, then back to the solid frame
-        self.assertEqual(e.leds[0], (0, 0, 0))
+class ReviewFixes(ProtocolTest):
+    def test_write_failure_gives_error_0_and_keeps_serial_alive(self):
+        self.assertEqual(self.cmd("AT+UF=w.png,10"), ">\r\n")
+        import builtins
+        real_open = builtins.open
 
-    def test_exclusive_bit_in_pattern_returns_to_solid_frame(self):
-        e = LedEngine()
-        e.set_solid(127, (0, 0, 9))
-        e.start([PatternLine(1, "000000", 0, 0), PatternLine(128 | 2, "FF0000", 0, 1000)], 1, 0.0)
-        e.tick(0.5)  # line 1 done instantly; line 2 running
-        self.assertEqual(e.leds[1], (255, 0, 0))
-        self.assertEqual(e.leds[0], (0, 0, 9))  # unmasked -> solid frame, not off
+        class Broken:
+            def __init__(self, *a, **k):
+                pass
+
+            def write(self, data):
+                raise OSError("disk error")
+
+            def close(self):
+                pass
+        builtins.open = lambda path, mode="r", *a, **k: (
+            Broken() if str(path).endswith("w.png") and "w" in mode else real_open(path, mode, *a, **k))
+        try:
+            os.write(self.master, bytes(10))
+            self.assertEqual(self.read(b"ERROR:0\r\n"), b"\r\nERROR:0\r\n")
+        finally:
+            builtins.open = real_open
+        self.assertEqual(self.cmd("AT+GDN"), "+DN:busytag-5100A1\r\n")
+
+    def test_cancelled_overwrite_truncates(self):
+        (self.dev.files_dir / "o.png").write_bytes(bytes(1000))
+        self.assertEqual(self.cmd("AT+UF=o.png,900"), ">\r\n")
+        os.write(self.master, bytes(512))
+        time.sleep(0.2)
+        self.proto.cancel_transfers()           # DTR drop / unmount
+        self.assertEqual(self.read(b"ERROR:0\r\n"), b"\r\nERROR:0\r\n")
+        self.assertEqual((self.dev.files_dir / "o.png").stat().st_size, 0)  # buffer lost
+
+    def test_cr_terminated_pattern_lines(self):
+        self.cmd("AT+CP=1", until=b">\r\n")
+        os.write(self.master, b"+CP:1,FF0000,1,0\r")
+        self.assertEqual(self.read(b"OK\r\n"), b"\r\nOK\r\n")
+
+    def test_identity_from_one_mac(self):
+        self.assertEqual(self.cmd("AT+GID"), "+ID:D4F98D5100A1\r\n")
+        again = Device(Path(self.tmp.name), "3.0")
+        self.assertEqual(again.config.device_id, self.dev.config.device_id)
+        self.assertEqual(again.config.ap_password, self.dev.config.ap_password)
+        other = Device(Path(self.tmp.name) / "x", "3.0", mac="00112233AABB")
+        self.assertEqual(other.name, "busytag-33AABB")
+
+    def test_sp_accepts_storage_path(self):
+        self.assertEqual(self.cmd("AT+SP=/data/def.png", until=b"SP,def.png\r\n\r\n"),
+                         "OK\r\n+evn:SP,def.png\r\n\r\n")
+        self.assertEqual(self.error("AT+SP=/datadef.png"), "ERROR:3")
+
+    def test_ap_switches_to_ap_mode(self):
+        self.assertEqual(self.cmd("AT+AP=lab,abcdefgh"), "OK\r\n")
+        self.assertEqual(self.cmd("AT+AP?"), "+AP:lab,0\r\n")
+        self.assertEqual(self.cmd("AT+QR=1", timeout=3), "OK\r\n")
+
+    def test_factory_reset_erases_settings(self):
+        self.cmd("AT+DB=37")
+        self.assertEqual(self.cmd("AT+FR"), "OK\r\n")
+        time.sleep(0.3)
+        self.assertEqual(self.cmd("AT+DB?"), "+DB:100\r\n")
+        self.cmd("AT+DB=37")
+        self.assertEqual(self.cmd("AT+RST"), "OK\r\n")
+        time.sleep(0.3)
+        self.assertEqual(self.cmd("AT+DB?"), "+DB:37\r\n")
+
+    def test_local_server(self):
+        self.assertEqual(self.error("AT+LS=1,1"), "ERROR:2")
+        self.assertEqual(self.error("AT+LS=1,80,x"), "ERROR:2")
+        self.assertEqual(self.cmd("AT+LS=0,8080,demo"), "OK\r\n")
+        self.assertEqual(self.cmd("AT+LS?"), "+LS:0,8080,1,STOPPED\r\n")
+        self.assertEqual(self.cmd("AT+LT?"), "+LT:demo\r\n")
+        self.assertRegex(self.cmd("AT+LT"), r"^\+LT:[A-Za-z0-9]{63}\r\n$")
+
+    def test_failed_cpd_keeps_prefix(self):
+        self.assertEqual(self.cmd("AT+CPD=+CP:1,FF0000,0,1\\rbad", until=b"ERROR:2\r\n"),
+                         "+evn:PP,0\r\nERROR:2\r\n")
+        self.assertEqual(self.cmd("AT+CP?", until=b"OK\r\n"), "+CP:1,FF0000,0,1\r\nOK\r\n")
+
+    def test_colour_parsing_like_sscanf(self):
+        self.assertEqual(self.error("AT+DC=ABC"), "ERROR:2")
+        self.assertEqual(self.cmd("AT+DC=FF 00 11"), "OK\r\n")
+        self.assertEqual(self.cmd("AT+DC?"), "+DC:FF0011\r\n")
 
 
 if __name__ == "__main__":

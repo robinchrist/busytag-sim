@@ -1,25 +1,30 @@
 """Qt window that draws the simulated BusyTag: body from the SVG, the LCD content,
-the toolbar, and the LED light diffusing through the translucent rim."""
+and the LED light diffusing through the translucent rim.
+
+The LCD is the panel buffer of busytag_sim.screen (what the firmware pushed to the
+ST7789), drawn pixel-exact: each panel pixel becomes a k x k block of device pixels
+(k an integer, nearest-neighbour, aligned to the device pixel grid). The window
+picks the largest k that fits; below k = 1 it falls back to smooth scaling.
+"""
 from __future__ import annotations
 
-import time
+import math
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from importlib import resources
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer
-from PySide6.QtGui import (QColor, QFont, QImage, QMovie, QPainter, QPainterPath, QPen,
+from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, QTimer
+from PySide6.QtGui import (QColor, QFont, QImage, QPainter, QPainterPath, QPen,
                            QRadialGradient)
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
 
 from .device import Device, Snapshot, to_hex
+from .screen import H as LCD_H, W as LCD_W
 
-SVG_NS = "{http://www.w3.org/2000/svg}"
 MARGIN = 80.0          # SVG units around the body, room for the halo
 RIM_GLOW_RADIUS = 120.0
 HALO_RADIUS = 150.0
-SCREEN_W, SCREEN_H = 240, 280
 
 
 @dataclass
@@ -55,7 +60,7 @@ class Geometry:
 
 
 class DeviceView(QWidget):
-    def __init__(self, device: Device, minimal: bool = False):
+    def __init__(self, device: Device, minimal: bool = False, scale: int = 2):
         super().__init__()
         self.dev = device
         # Minimal: the front plate only, no halo and no room around it.
@@ -65,68 +70,62 @@ class DeviceView(QWidget):
         self.svg = QSvgRenderer(svg)
         self.geo = Geometry(svg)
         self.snap: Snapshot = device.snapshot()
-        self._media_key: tuple[str, int] | None = None
-        self._image: QImage | None = None
-        self._movie: QMovie | None = None
-        w, h = self.geo.size
-        m = self.margin
-        self.setMinimumSize(int((w + 2 * m) * 0.4), int((h + 2 * m) * 0.4))
-        self.resize(int(w + 2 * m), int(h + 2 * m))
+        self._lcd_version = -1
+        self._lcd = QImage()
+        # SVG units per panel pixel
+        self.unit = self.geo.screen.rect.width() / LCD_W
+        self.setMinimumSize(self._size_for(0.4))
+        self.resize(self._size_for(scale))
         timer = QTimer(self)
         timer.timeout.connect(self.refresh)
         timer.start(16)
 
-    def sizeHint(self) -> QSize:
+    def _total(self) -> tuple[float, float]:
         w, h = self.geo.size
-        return QSize(int(w + 2 * self.margin), int(h + 2 * self.margin))
+        return w + 2 * self.margin, h + 2 * self.margin
 
-    # -- state -----------------------------------------------------------------
+    def _size_for(self, k: float) -> QSize:
+        """Window size (logical pixels) that shows the LCD at k device pixels per pixel."""
+        tw, th = self._total()
+        s = k / self.unit / max(self.devicePixelRatioF(), 1.0)
+        return QSize(math.ceil(tw * s), math.ceil(th * s))
+
+    def sizeHint(self) -> QSize:
+        return self._size_for(2)
+
+    # -- state -----------------------------------------------------------------------
 
     def refresh(self) -> None:
         self.snap = self.dev.snapshot()
-        key = (self.snap.image, self.snap.image_version)
-        if key != self._media_key:
-            self._media_key = key
-            self._load_media()
+        if self.snap.lcd_version != self._lcd_version:
+            self._lcd_version = self.snap.lcd_version
+            self._lcd = QImage(self.snap.lcd, LCD_W, LCD_H, LCD_W * 2,
+                               QImage.Format.Format_RGB16).copy()
         self.update()
 
-    def _load_media(self) -> None:
-        if self._movie:
-            self._movie.stop()
-            self._movie = None
-        self._image = None
-        path = self.snap.storage_dir / self.snap.image
-        if not path.is_file():
-            return
-        if path.suffix.lower() == ".gif":
-            movie = QMovie(str(path))
-            if movie.isValid():
-                movie.setCacheMode(QMovie.CacheMode.CacheAll)
-                movie.start()
-                self._movie = movie
-                return
-        img = QImage(str(path))
-        self._image = None if img.isNull() else img
-
-    def _frame(self) -> QImage | None:
-        if self._movie:
-            return self._movie.currentImage()
-        return self._image
-
-    # -- painting --------------------------------------------------------------
+    # -- painting --------------------------------------------------------------------
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         p.fillRect(self.rect(), QColor("#0d0d11"))
 
-        w, h = self.geo.size
+        # Work in device pixels so the LCD lands on the pixel grid.
+        dpr = self.devicePixelRatioF()
+        p.scale(1 / dpr, 1 / dpr)
+        dw, dh = self.width() * dpr, self.height() * dpr
+        tw, th = self._total()
+        fit = min(dw / tw, dh / th) * self.unit     # device px per panel px
+        k = math.floor(fit) if fit >= 1 else fit
+        s = k / self.unit                           # device px per SVG unit
         m = self.margin
-        scale = min(self.width() / (w + 2 * m), self.height() / (h + 2 * m))
-        p.translate((self.width() - w * scale) / 2, (self.height() - h * scale) / 2)
-        p.scale(scale, scale)
+        sx, sy = self.geo.screen.rect.x(), self.geo.screen.rect.y()
+        lcd_x = math.floor((dw - tw * s) / 2 + (m + sx) * s)
+        lcd_y = math.floor((dh - th * s) / 2 + (m + sy) * s)
+        p.translate(lcd_x - sx * s, lcd_y - sy * s)
+        p.scale(s, s)
 
+        w, h = self.geo.size
         leds = [QColor(*c) for c in self.snap.leds]
         lit = [(pos, c) for pos, c in zip(self.geo.leds, leds) if c.rgb() & 0xFFFFFF]
 
@@ -134,7 +133,7 @@ class DeviceView(QWidget):
         if not self.minimal:
             self._glow(p, lit, HALO_RADIUS, 0.45, None)
         self.svg.render(p, QRectF(0, 0, w, h))
-        self._screen(p)
+        self._screen(p, lcd_x, lcd_y, k)
         # Rim: the translucent plastic scatters each LED's light along the edge.
         self._glow(p, lit, RIM_GLOW_RADIUS, 1.0, self.geo.rim)
         p.end()
@@ -159,107 +158,20 @@ class DeviceView(QWidget):
             p.drawEllipse(pos, radius, radius)
         p.restore()
 
-    def _screen(self, p: QPainter) -> None:
-        s = self.geo.screen
-        snap = self.snap
+    def _screen(self, p: QPainter, lcd_x: int, lcd_y: int, k: float) -> None:
+        """The panel, in device pixels: k x k blocks per panel pixel."""
         p.save()
-        p.setClipPath(s.path())
-        p.fillRect(s.rect, Qt.GlobalColor.black)
-        if snap.receiving is not None:
-            self._receiving(p, s.rect, *snap.receiving)
-        elif snap.display_mode == "color":
-            # AT+DC writes the framebuffer directly: no image, no toolbar.
-            p.fillRect(s.rect, QColor(*snap.fill_color))
-        elif snap.display_mode == "qr":
-            self._qr(p, s.rect)
-        else:
-            frame = self._frame()
-            if frame is not None and not frame.isNull():
-                # Fit the 240x280 panel; other sizes are scaled to fit, centred.
-                fs = frame.size().scaled(int(s.rect.width()), int(s.rect.height()),
-                                         Qt.AspectRatioMode.KeepAspectRatio)
-                target = QRectF(0, 0, fs.width(), fs.height())
-                target.moveCenter(s.rect.center())
-                p.drawImage(target, frame)
-            if snap.toolbar:
-                self._toolbar(p, s.rect)
-        dim = 1.0 - snap.backlight / 100.0
+        p.setClipPath(self.geo.screen.path())   # rounded panel corners (SVG units)
+        p.resetTransform()
+        integer = k >= 1 and k == int(k)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, not integer)
+        target = QRect(lcd_x, lcd_y, round(LCD_W * k), round(LCD_H * k))
+        p.drawImage(target, self._lcd)
+        # Backlight PWM: below 100 % the whole panel is darker.
+        dim = 1.0 - self.snap.backlight / 100.0
         if dim > 0:
-            p.fillRect(s.rect, QColor(0, 0, 0, int(255 * dim)))
+            p.fillRect(target, QColor(0, 0, 0, round(255 * dim)))
         p.restore()
-
-    def _receiving(self, p: QPainter, screen: QRectF, name: str, pct: int) -> None:
-        k = screen.height() / SCREEN_H
-        font = QFont("Noto Sans")
-        font.setPixelSize(int(15 * k))
-        p.setFont(font)
-        p.setPen(QColor("#f0f0f0"))
-        p.drawText(screen.adjusted(10 * k, 0, -10 * k, -20 * k),
-                   Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
-                   f"Receiving: {name} ({pct}%)")
-        bar = QRectF(screen.left() + 30 * k, screen.center().y() + 20 * k,
-                     screen.width() - 60 * k, 6 * k)
-        p.fillRect(bar, QColor("#333"))
-        p.fillRect(QRectF(bar.left(), bar.top(), bar.width() * pct / 100, bar.height()),
-                   QColor("#f0f0f0"))
-
-    def _qr(self, p: QPainter, screen: QRectF) -> None:
-        """Stand-in for the firmware's QR code; its content is not known."""
-        p.fillRect(screen, Qt.GlobalColor.white)
-        n = 25
-        size = min(screen.width(), screen.height()) * 0.7
-        cell = size / n
-        x0 = screen.center().x() - size / 2
-        y0 = screen.top() + (screen.height() - size) / 2 - 12 * cell / 5
-        finders = [(0, 0), (n - 7, 0), (0, n - 7)]
-
-        def in_finder(x: int, y: int) -> bool | None:
-            for fx, fy in finders:
-                if fx <= x < fx + 7 and fy <= y < fy + 7:
-                    dx, dy = x - fx, y - fy
-                    ring = min(dx, dy, 6 - dx, 6 - dy)
-                    return ring != 1
-            return None
-
-        for y in range(n):
-            for x in range(n):
-                f = in_finder(x, y)
-                dark = f if f is not None else ((x * 7 + y * 13 + x * y) % 5 < 2)
-                if dark:
-                    p.fillRect(QRectF(x0 + x * cell, y0 + y * cell, cell + 0.5, cell + 0.5),
-                               Qt.GlobalColor.black)
-        font = QFont("Noto Sans")
-        font.setPixelSize(int(cell * 2.4))
-        p.setFont(font)
-        p.setPen(QColor("#555"))
-        p.drawText(QRectF(screen.left(), y0 + size + cell, screen.width(), cell * 4),
-                   Qt.AlignmentFlag.AlignCenter, "QR placeholder")
-
-    def _toolbar(self, p: QPainter, screen: QRectF) -> None:
-        k = screen.height() / SCREEN_H
-        bar = QRectF(screen.left(), screen.top(), screen.width(), 26 * k)
-        p.fillRect(bar, QColor(0, 0, 0, int(255 * self.snap.bar_opacity / 100)))
-        font = QFont("Noto Sans")
-        font.setPixelSize(int(14 * k))
-        font.setBold(True)
-        p.setFont(font)
-        p.setPen(QColor("#f0f0f0"))
-        texts = {0: "◔ Wi-Fi", 1: time.strftime("%H:%M"), 2: "34°C"}
-        pad = 22 * k
-        left, right = bar.left() + pad, bar.right() - pad
-        for item, (enabled, side) in sorted(self.snap.toolbar_items.items()):
-            text = texts.get(item)
-            if not enabled or text is None:
-                continue
-            tw = p.fontMetrics().horizontalAdvance(text)
-            if side == 0:
-                p.drawText(QRectF(left, bar.top(), tw, bar.height()),
-                           Qt.AlignmentFlag.AlignVCenter, text)
-                left += tw + 10 * k
-            else:
-                p.drawText(QRectF(right - tw, bar.top(), tw, bar.height()),
-                           Qt.AlignmentFlag.AlignVCenter, text)
-                right -= tw + 10 * k
 
 
 class LedStrip(QWidget):
@@ -290,11 +202,11 @@ class LedStrip(QWidget):
 
 
 class Window(QWidget):
-    def __init__(self, device: Device, port: str, minimal: bool = False):
+    def __init__(self, device: Device, port: str, minimal: bool = False, scale: int = 2):
         super().__init__()
         self.setWindowTitle(f"BusyTag simulator - {device.name}")
         self.setStyleSheet("background:#0d0d11; color:#bbb;")
-        self.view = DeviceView(device, minimal)
+        self.view = DeviceView(device, minimal, scale)
         self.strip = LedStrip(self.view)
         self.status = QLabel()
         self.status.setStyleSheet("padding:4px; font-family:monospace;")
@@ -314,12 +226,12 @@ class Window(QWidget):
     def _status(self) -> None:
         s = self.view.snap
         self.strip.update()
-        self.status.setText(f"{self.port}  {s.display_mode}={s.image}  backlight={s.backlight}  "
+        self.status.setText(f"{self.port}  image={s.image}  backlight={s.backlight}  "
                             f"pattern={'playing' if s.playing else 'stopped'}")
 
 
-def run(device: Device, port: str, minimal: bool = False) -> int:
+def run(device: Device, port: str, minimal: bool = False, scale: int = 2) -> int:
     app = QApplication.instance() or QApplication([])
-    win = Window(device, port, minimal)
+    win = Window(device, port, minimal, scale)
     win.show()
     return app.exec()

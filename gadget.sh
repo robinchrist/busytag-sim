@@ -4,11 +4,14 @@
 # talks to the device side, /dev/ttyGS0.
 #
 # Usage (as root): gadget.sh up [user] | down | unplug | plug | status
+# The USB serial number is the device's station MAC, as on the real device; set
+# BUSYTAG_MAC to match the simulator's --mac (both default to D4F98D5100A1).
 set -eu
 
 G=/sys/kernel/config/usb_gadget/busytag-sim
 VID=0x303a
 PID=0x81df
+MAC=${BUSYTAG_MAC:-D4F98D5100A1}
 
 udc() { ls /sys/class/udc | grep '^dummy_udc' | head -n1; }
 
@@ -34,8 +37,8 @@ up() {
     echo 0x0300 > "$G/bcdDevice"
     mkdir "$G/strings/0x409"
     echo "SIA BUSY TAG" > "$G/strings/0x409/manufacturer"
-    echo "Busy Tag (simulated)" > "$G/strings/0x409/product"
-    echo "SIM0001" > "$G/strings/0x409/serialnumber"
+    echo "BUSY TAG" > "$G/strings/0x409/product"
+    echo "$MAC" > "$G/strings/0x409/serialnumber"
     mkdir "$G/configs/c.1"
     mkdir "$G/configs/c.1/strings/0x409"
     echo "CDC" > "$G/configs/c.1/strings/0x409/configuration"

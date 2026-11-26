@@ -1,32 +1,39 @@
-"""The firmware's 25 built-in LED presets (AT+DP / AT+GDPL).
+"""The firmware's 25 built-in LED patterns (AT+DP / AT+GDPL).
 
-Names and order come from the firmware (v3.0). The firmware's line data was not
-extracted; lines are taken from BusyTag.Lib's predefined patterns of the same name,
-"Rainbow" from the library's commented-out version, and "Purple Glow" is invented.
+Names from the firmware's table led_pattern_names (0x3c133f4c), steps from the
+led_pattern_* builders (FW 0x4200d124..0x4200d318); colours converted from the
+firmware's 0xBBRRGG to RRGGBB.
 """
-from .device import PatternLine
+from .led import Step
 
-_COLORS = [("Red", "FF0000", "110000"), ("Green", "00FF00", "001100"),
-           ("Blue", "0000FF", "000011"), ("Yellow", "FFFF00", "111100"),
-           ("Magenta", "FF00FF", "110011"), ("Cyan", "00FFFF", "001111"),
-           ("White", "FFFFFF", "111111")]
-
-
-def _p(*lines: tuple[int, str, int, int]) -> list[PatternLine]:
-    return [PatternLine(*line) for line in lines]
+_COLORS = [("Red", (255, 0, 0)), ("Green", (0, 255, 0)), ("Blue", (0, 0, 255)),
+           ("Yellow", (255, 255, 0)), ("Magenta", (255, 0, 255)), ("Cyan", (0, 255, 255)),
+           ("White", (255, 255, 255))]
+OFF = (0, 0, 0)
 
 
-PRESETS: list[tuple[str, list[PatternLine]]] = [
-    ("Purple Glow", _p((127, "8000FF", 150, 10), (127, "100020", 150, 10))),
-    ("Police 1", _p((120, "FF0000", 5, 50), (120, "000000", 5, 50),
-                    (15, "0000FF", 5, 50), (15, "000000", 5, 50))),
-    ("Police 2", _p(*[(m, c, 3, 20) for m, col in ((120, "FF0000"), (15, "0000FF"))
-                      for c in (col, "000000", col, "000000")])),
-    *[(f"{n} Flashes", _p((127, c, 5, 10), (127, "000000", 5, 10))) for n, c, _ in _COLORS],
-    *[(f"{n} Running", _p(*[(128 | (1 << i), c, 10, 0) for i in range(7)]))
-      for n, c, _ in _COLORS],
-    *[(f"{n} Pulses", _p((127, c, 150, 10), (127, dim, 150, 10))) for n, c, dim in _COLORS],
-    ("Rainbow", _p(*[(127, c, 80, 20) for c in ("FF0000", "FF8000", "FFFF00", "00FF00",
-                                                 "00FFFF", "0000FF", "8000FF", "FF00FF")])),
+def _dim(c: tuple[int, int, int]) -> tuple[int, int, int]:
+    return tuple(0x11 if v else 0 for v in c)  # type: ignore[return-value]
+
+
+PRESETS: list[tuple[str, list[Step]]] = [
+    ("Purple Glow", [Step(0x7F, (0x08, 0x00, 0x10), 120, 10),
+                     Step(0x7F, (0x30, 0x00, 0x50), 100, 5),
+                     Step(0x7F, (0xB4, 0x00, 0xFF), 80, 15),
+                     Step(0x7F, (0xFF, 0x00, 0xB4), 100, 15),
+                     Step(0x7F, (0xB4, 0x00, 0xFF), 80, 15),
+                     Step(0x7F, (0x30, 0x00, 0x50), 100, 5)]),
+    ("Police 1", [Step(0x78, (255, 0, 0), 5, 50), Step(0x78, OFF, 5, 50),
+                  Step(0x0F, (0, 0, 255), 5, 50), Step(0x0F, OFF, 5, 50)]),
+    ("Police 2", [Step(m, c, 3, 20) for m, col in ((0x78, (255, 0, 0)), (0x0F, (0, 0, 255)))
+                  for c in (col, OFF, col, OFF)]),
+    *[(f"{n} Flashes", [Step(0x7F, c, 5, 10), Step(0x7F, OFF, 5, 10)]) for n, c in _COLORS],
+    *[(f"{n} Running", [Step(0x80 | (1 << i), c, 10, 0) for i in range(7)])
+      for n, c in _COLORS],
+    *[(f"{n} Pulses", [Step(0x7F, c, 150, 10), Step(0x7F, _dim(c), 150, 10)])
+      for n, c in _COLORS],
+    ("Rainbow", [Step(0x7F, c, 80, 20) for c in (
+        (255, 0, 0), (255, 128, 0), (255, 255, 0), (0, 255, 0), (0, 255, 255), (0, 0, 255),
+        (128, 0, 255), (255, 0, 255))]),
 ]
 assert len(PRESETS) == 25
